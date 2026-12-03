@@ -134,6 +134,30 @@ fn fixed(min_similarity: u64) -> u32 {
     distance_floor(min_similarity)
 }
 
+/// Order-independent key for a pair of digests, matching how `dedup_verdict`
+/// stores "different" decisions.
+fn pair_key(a: &str, b: &str) -> String {
+    if a <= b {
+        format!("{a}|{b}")
+    } else {
+        format!("{b}|{a}")
+    }
+}
+
+/// Every pair the reviewer marked "different", as normalized pair keys.
+fn different_pairs() -> HashSet<String> {
+    let mut set = HashSet::new();
+    let Ok(Some(ns_id)) = client::namespace_get(DIFF_NS.into()) else {
+        return set;
+    };
+    let tag_ids = client::get_tag_ids_namespace_id(ns_id).unwrap_or_default();
+    let tags = client::get_tag_id_bulk(tag_ids).unwrap_or_default();
+    for (_, tag) in tags {
+        set.insert(tag.name);
+    }
+    set
+}
+
 // ---------------------------------------------------------------------------
 // FFI entry points
 // ---------------------------------------------------------------------------
@@ -316,15 +340,19 @@ fn dedup_list_impl(input: CallbackInfoInput) -> HashMap<String, CallbackCustomDa
     let floor = fixed(nums.get(2).copied().unwrap_or(0));
 
     let map = index();
-    // A digest is listed when it has at least one other digest within the floor.
+    let different = different_pairs();
+    // A digest is listed when it has at least one other digest within the floor
+    // that the reviewer has not already marked "different".
     let digests: Vec<String> = map
         .keys()
         .filter(|a| {
             let a = a.as_str();
             floor == HASH_BITS
-                || map
-                    .keys()
-                    .any(|b| a != b.as_str() && hamming(a, b).is_some_and(|d| d <= floor))
+                || map.keys().any(|b| {
+                    a != b.as_str()
+                        && hamming(a, b).is_some_and(|d| d <= floor)
+                        && !different.contains(&pair_key(a, b))
+                })
         })
         .cloned()
         .collect();
@@ -363,6 +391,7 @@ fn dedup_rank_impl(input: CallbackInfoInput) -> HashMap<String, CallbackCustomDa
     let floor = fixed(nums.get(1).copied().unwrap_or(0));
 
     let map = index();
+    let different = different_pairs();
     let mut scored: Vec<(u32, String)> = map
         .keys()
         .filter_map(|b| {
@@ -371,7 +400,7 @@ fn dedup_rank_impl(input: CallbackInfoInput) -> HashMap<String, CallbackCustomDa
             }
             hamming(digest_a, b).map(|d| (d, b.clone()))
         })
-        .filter(|(d, _)| *d <= floor)
+        .filter(|(d, b)| *d <= floor && !different.contains(&pair_key(digest_a, b)))
         .collect();
     scored.sort_by_key(|(d, _)| *d);
 
@@ -453,13 +482,14 @@ fn dedup_verdict_impl(input: CallbackInfoInput) -> HashMap<String, CallbackCusto
     // "different" pairs are remembered so ranking drops them next time: tag both
     // sides with a shared marker related to each other.
     if verdict == "different" {
+        let key = pair_key(a, b);
         for file_id in files_a.iter().chain(files_b.iter()) {
             let _ = client::put_tags_to_file(
                 *file_id,
                 vec![FileTagAction {
                     operation: TagOperation::Add,
                     tags: vec![PluginTag {
-                        tag: tag(DIFF_NS, format!("{a}|{b}")),
+                        tag: tag(DIFF_NS, key.clone()),
                         ..Default::default()
                     }],
                 }],
@@ -539,6 +569,7 @@ fn dedup_marks_impl(input: CallbackInfoInput) -> HashMap<String, CallbackCustomD
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine;
 
     #[test]
     fn hamming_distance() {
