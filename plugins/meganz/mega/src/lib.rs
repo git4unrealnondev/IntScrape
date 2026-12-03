@@ -786,14 +786,20 @@ impl Client {
     /// - https://mega.nz/folder/{node_id}#{node_key}
     #[allow(rustdoc::bare_urls)]
     pub async fn fetch_public_nodes(&self, url: &str) -> Result<Nodes> {
-        let payload = match url.split_at(16) {
-            ("https://mega.nz/", payload) => payload,
-            _ => {
-                return Err(Error::InvalidPublicUrlFormat);
-            }
-        };
+        let url = url.trim();
+        let after_scheme = url
+            .strip_prefix("https://")
+            .or_else(|| url.strip_prefix("http://"))
+            .unwrap_or(url);
+        let after_host = after_scheme
+            .strip_prefix("www.mega.nz/")
+            .or_else(|| after_scheme.strip_prefix("mega.nz/"))
+            .or_else(|| after_scheme.strip_prefix("www.mega.co.nz/"))
+            .or_else(|| after_scheme.strip_prefix("mega.co.nz/"))
+            .ok_or(Error::InvalidPublicUrlFormat)?;
+        let payload = after_host;
 
-        let (node_kind, payload) = match payload.split_once("/") {
+        let (node_kind, payload) = match payload.split_once('/') {
             Some(("file", payload)) => (NodeKind::File, payload),
             Some(("folder", payload)) => (NodeKind::Folder, payload),
             _ => {
@@ -802,11 +808,15 @@ impl Client {
         };
 
         let (node_id, node_key) = payload
-            .split_once("#")
+            .split_once('#')
             .ok_or(Error::InvalidPublicUrlFormat)?;
 
         let mut node_key = {
-            let key = node_key.split_once('/').map_or(node_key, |it| it.0);
+            let key = node_key
+                .strip_prefix('!')
+                .unwrap_or(node_key)
+                .split_once('/')
+                .map_or(node_key, |it| it.0);
             BASE64_URL_SAFE_NO_PAD.decode(key)?
         };
 
@@ -1068,9 +1078,20 @@ impl Client {
     /// - https://mega.nz/#P!{payload}
     #[allow(rustdoc::bare_urls)]
     pub async fn fetch_protected_nodes(&self, url: &str, password: &str) -> Result<Nodes> {
-        let decoded_full = match url.split_at(19) {
-            ("https://mega.nz/#P!", payload) => BASE64_URL_SAFE_NO_PAD.decode(payload)?,
-            _ => {
+        let url = url.trim();
+        let after_scheme = url
+            .strip_prefix("https://")
+            .or_else(|| url.strip_prefix("http://"))
+            .unwrap_or(url);
+        let after_host = after_scheme
+            .strip_prefix("www.mega.nz/")
+            .or_else(|| after_scheme.strip_prefix("mega.nz/"))
+            .or_else(|| after_scheme.strip_prefix("www.mega.co.nz/"))
+            .or_else(|| after_scheme.strip_prefix("mega.co.nz/"))
+            .unwrap_or(after_scheme);
+        let decoded_full = match after_host.strip_prefix("#P!") {
+            Some(payload) => BASE64_URL_SAFE_NO_PAD.decode(payload)?,
+            None => {
                 return Err(Error::InvalidUrlFormat);
             }
         };

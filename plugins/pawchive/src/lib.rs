@@ -36,7 +36,8 @@ fn get_plugin_info_impl() -> Vec<shared_types::Plugin> {
         name: "Pawchive".into(),
         properties: vec![
             PluginProperties::ThreadNum(1),
-            PluginProperties::Ratelimit(1, std::time::Duration::from_secs(1)),
+            PluginProperties::JobNum(1),
+            PluginProperties::Ratelimit(1, std::time::Duration::from_secs(2)),
             PluginProperties::Sites(vec!["pawchive".into(), "pawchive.pw".into()]),
             PluginProperties::Modifier(TargetModifier {
                 target: ModifierTarget::Text,
@@ -51,7 +52,7 @@ fn get_plugin_info_impl() -> Vec<shared_types::Plugin> {
             }),
             PluginProperties::Modifier(TargetModifier {
                 target: ModifierTarget::Media,
-                modifier: DownloadModifiers::Timeout(Some(Duration::from_mins(4))),
+                modifier: DownloadModifiers::Timeout(Some(Duration::from_mins(60))),
             }), /* PluginProperties::Modifier(TargetModifier {
                 target: ModifierTarget::Media,
                 modifier: DownloadModifiers::Header((
@@ -106,36 +107,386 @@ pub fn url_dump_impl(
         })
         .collect();
 
+    if urls.is_empty() {
+        let normal_queries: Vec<String> = scraperdata
+            .job
+            .param
+            .iter()
+            .filter_map(|p| match p {
+                ScraperParam::Normal(q) if !q.trim().is_empty() => Some(q.trim().to_string()),
+                _ => None,
+            })
+            .collect();
+    for q in normal_queries {
+            if let Ok(uid) = q.parse::<u64>() {
+                let mut ud = scraperdata.job.user_data.clone();
+                ud.insert("pawchive_profile_user_id".into(), uid.to_string());
+                ud.insert("pawchive_profile_service".into(), "patreon".into());
+                out.push(ScraperDataReturn {
+                    job: PluginJob {
+                        site: scraperdata.job.site.clone(),
+                        priority: scraperdata.job.priority,
+                        param: vec![ScraperParam::Url(shared_types::Url {
+                            url: format!("https://{SITE_ROOT}/patreon/user/{uid}"),
+                            ..Default::default()
+                        })],
+                        user_data: ud,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+            }
+            let encoded_q: String = url::form_urlencoded::byte_serialize(q.as_bytes()).collect();
+            for o in (0..URL_GEN_MAX).step_by(50) {
+                let search_url = format!("https://{SITE_ROOT}/api/v1/posts?query={encoded_q}&o={o}");
+                let mut ud = scraperdata.job.user_data.clone();
+                ud.insert("pawchive_search_query".into(), q.clone());
+                out.push(ScraperDataReturn {
+                    job: PluginJob {
+                        site: scraperdata.job.site.clone(),
+                        priority: scraperdata.job.priority,
+                        param: vec![ScraperParam::Url(shared_types::Url {
+                            url: search_url,
+                            ..Default::default()
+                        })],
+                        user_data: ud,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+            }
+        }
+    }
+
     for url in urls.iter() {
         let properties = filter_url(url);
+        let mut base_user_data = scraperdata.job.user_data.clone();
+        let profile_user = scraperdata
+            .job
+            .user_data
+            .get("pawchive_profile_user_id")
+            .cloned()
+            .or_else(|| {
+                properties.iter().find_map(|p| {
+                    if let UrlProperties::UserId(u) = p {
+                        Some(u.clone())
+                    } else {
+                        None
+                    }
+                })
+            })
+            .or_else(|| {
+                url.split("/user/")
+                    .nth(1)
+                    .and_then(|rest| rest.split(['/', '?']).next())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+            });
+        let profile_svc = scraperdata
+            .job
+            .user_data
+            .get("pawchive_profile_service")
+            .cloned()
+            .or_else(|| {
+                properties.iter().find_map(|p| {
+                    if let UrlProperties::Service(s) = p {
+                        Some(s.clone())
+                    } else {
+                        None
+                    }
+                })
+            })
+            .or_else(|| {
+                url.split('/')
+                    .find(|seg| {
+                        !seg.is_empty()
+                            && *seg != "api"
+                            && *seg != "v1"
+                            && *seg != "posts"
+                            && *seg != "post"
+                            && *seg != "user"
+                            && !seg.contains('?')
+                    })
+                    .map(|s| s.to_string())
+            });
+        if let (Some(p_uid), Some(p_svc)) = (profile_user.clone(), profile_svc.clone()) {
+            base_user_data
+                .entry("pawchive_profile_user_id".into())
+                .or_insert_with(|| p_uid.clone());
+            base_user_data
+                .entry("pawchive_profile_service".into())
+                .or_insert_with(|| p_svc.clone());
+            // A profile counts as already fetched once its deterministic
+            // avatar-URL tag exists: the profile parser creates
+            // `Pawchive_User_Avatar_Url` = https://<root>/icons/<svc>/<uid>
+            // unconditionally. The previous check looked for a
+            // `Pawchive_User_Name` tag *named* p_uid, but that tag is named the
+            // user's display name, not the id, so it never matched and the
+            // `/profile` job was re-enqueued for every post of the same artist.
+            let avatar_url = format!("https://{SITE_ROOT}/icons/{p_svc}/{p_uid}");
+            let has_name_in_db = client::tags_by_exact_name(avatar_url)
+                .ok()
+                .is_some_and(|tags| {
+                    tags.iter()
+                        .any(|(_, ns, _)| ns == "Pawchive_User_Avatar_Url")
+                });
+            // Already fetched on a previous pass (the profile job sets this flag), or a
+            // profile job for this artist is still queued: don't enqueue another one.
+            let already_fetched = scraperdata
+                .job
+                .user_data
+                .get("pawchive_profile_fetched")
+                .is_some_and(|v| v == "1");
+            if !has_name_in_db && !already_fetched {
+                base_user_data.remove("pawchive_profile_fetched");
+                let mut p_data = base_user_data.clone();
+                p_data.insert("pawchive_profile_fetched".into(), "1".into());
+                out.push(ScraperDataReturn {
+                    job: PluginJob {
+                        priority: shared_types::DEFAULT_PRIORITY + 1,
+                        site: scraperdata.job.site.clone(),
+                        param: vec![ScraperParam::Url(shared_types::Url {
+                            url: format!(
+                                "https://{SITE_ROOT}/api/v1/{p_svc}/user/{p_uid}/profile"
+                            ),
+                            ..Default::default()
+                        })],
+                        user_data: p_data,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+            }
+        }
+        if !url.contains("/api/v1/")
+            && let Some(profile_user) = scraperdata.job.user_data.get("pawchive_profile_user_id")
+            && let Some(profile_svc) = scraperdata.job.user_data.get("pawchive_profile_service")
+        {
+            if !base_user_data.contains_key("pawchive_profile_user_id") {
+                base_user_data.insert("pawchive_profile_user_id".into(), profile_user.clone());
+            }
+            if !base_user_data.contains_key("pawchive_profile_service") {
+                base_user_data.insert("pawchive_profile_service".into(), profile_svc.clone());
+            }
+            // Only the first page is enqueued here; `parser_call` chains the
+            // next page (o += 50) only when this page actually had posts, so a
+            // small creator costs 1 request instead of 6. Skip entirely if the
+            // user's profile is already in the DB (avatar tag) -- otherwise a
+            // single artist with many posts re-fetches the listing per post.
+            let avatar_url = format!("https://{SITE_ROOT}/icons/{profile_svc}/{profile_user}");
+            let listing_done = client::tags_by_exact_name(avatar_url)
+                .ok()
+                .is_some_and(|tags| {
+                    tags.iter()
+                        .any(|(_, ns, _)| ns == "Pawchive_User_Avatar_Url")
+                });
+            if !listing_done {
+                let user_api_url = format!(
+                    "https://{SITE_ROOT}/api/v1/{}/user/{}?o=0",
+                    profile_svc, profile_user
+                );
+                out.push(ScraperDataReturn {
+                    job: PluginJob {
+                        site: scraperdata.job.site.clone(),
+                        priority: scraperdata.job.priority,
+                        param: vec![ScraperParam::Url(shared_types::Url {
+                            url: user_api_url,
+                            ..Default::default()
+                        })],
+                        user_data: base_user_data.clone(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+            }
+        } else if !url.contains("/api/v1/")
+            && shared_types::helpers::is_recursion(&scraperdata.job.user_data)
+            && let Some(UrlProperties::Service(service)) =
+                properties.iter().find(|p| matches!(p, UrlProperties::Service(_)))
+            && let Some(UrlProperties::UserId(user_id)) =
+                properties.iter().find(|p| matches!(p, UrlProperties::UserId(_)))
+        {
+            if !base_user_data.contains_key("pawchive_profile_user_id") {
+                base_user_data.insert("pawchive_profile_user_id".into(), user_id.clone());
+            }
+            if !base_user_data.contains_key("pawchive_profile_service") {
+                base_user_data.insert("pawchive_profile_service".into(), service.clone());
+            }
+            let profile_url = format!("https://{SITE_ROOT}/{service}/user/{user_id}");
+            out.push(ScraperDataReturn {
+                job: PluginJob {
+                    site: scraperdata.job.site.clone(),
+                    priority: shared_types::DEFAULT_PRIORITY - 4,
+                    param: vec![shared_types::ScraperParam::Url(shared_types::Url {
+                        url: profile_url,
+                        ..Default::default()
+                    })],
+                    user_data: BTreeMap::from([
+                        ("pawchive_profile_user_id".into(), user_id.to_string()),
+                        ("pawchive_profile_service".into(), service.to_string()),
+                    ]),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            for o in (0..URL_GEN_MAX).step_by(50) {
+                let user_api_url =
+                    format!("https://{SITE_ROOT}/api/v1/{}/user/{}?o={}", service, user_id, o);
+                out.push(ScraperDataReturn {
+                    job: PluginJob {
+                        site: scraperdata.job.site.clone(),
+                        priority: scraperdata.job.priority,
+                        param: vec![ScraperParam::Url(shared_types::Url {
+                            url: user_api_url,
+                            ..Default::default()
+                        })],
+                        user_data: base_user_data.clone(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+            }
+        }
         let requests = if url.contains("/api/v1/") {
             vec![url.clone()]
         } else {
             generate_api_request(&properties)
         };
         for url in requests {
-            let mut user_data = BTreeMap::new();
+            let existing_limit_to = scraperdata
+                .job
+                .user_data
+                .get("comments_limit_to")
+                .cloned();
+            let existing_comments_count = scraperdata
+                .job
+                .user_data
+                .get("comments_count")
+                .cloned();
             if let Some(post_id) = comments_post_id(&properties).or_else(|| {
                 url.strip_suffix("/comments")
                     .and_then(|base| base.rsplit("/post/").next())
                     .map(str::to_owned)
             }) {
+                let limit_to = existing_limit_to
+                    .clone()
+                    .unwrap_or_else(|| format!("{post_id}_comments"));
+                let post_edited_tag = Tag {
+                    name: limit_to.clone(),
+                    namespace: pawchive_namespace(
+                        "Pawchive_Post_Edited",
+                        "When a post was edited in Pawchive",
+                    ),
+                };
+                let post_exists = client::get_tag_file(post_edited_tag)
+                    .ok()
+                    .flatten()
+                    .is_some();
+                let comment_scope_prefix = format!("{limit_to}_");
+                let has_existing_comment_scopes = client::namespace_get(
+                    "Pawchive_Post_Comment_Scope".into(),
+                )
+                .ok()
+                .flatten()
+                .and_then(|ns_id| {
+                    client::get_tag_ids_namespace_id_limited(ns_id, Some(2000))
+                        .ok()
+                        .map(|ids| ids.into_iter().collect::<std::collections::HashSet<u64>>())
+                })
+                .is_some_and(|tag_ids| {
+                    client::get_tag_id_bulk(tag_ids).ok().is_some_and(|tags| {
+                        tags.values()
+                            .any(|t| t.name.starts_with(&comment_scope_prefix))
+                    })
+                });
+                let count_matches = if post_exists && existing_comments_count.is_some() {
+                    client::tags_by_exact_name(limit_to.clone())
+                        .ok()
+                        .is_some_and(|tags| {
+                            tags.iter().any(|(_, ns, _)| {
+                                ns == "Pawchive_Post_Comment_Count"
+                            })
+                        })
+                } else {
+                    false
+                };
+                if post_exists
+                    && has_existing_comment_scopes
+                    && existing_comments_count.is_some()
+                    && count_matches
+                {
+                    continue;
+                }
+                let mut user_data = BTreeMap::new();
                 user_data.insert("comments_post_id".into(), post_id.clone());
-                user_data.insert("comments_limit_to".into(), format!("{post_id}_comments"));
-            }
-            out.push(ScraperDataReturn {
-                job: shared_types::PluginJob {
-                    site: scraperdata.job.site.clone(),
-                    priority: shared_types::DEFAULT_PRIORITY - 2,
-                    param: vec![shared_types::ScraperParam::Url(shared_types::Url {
-                        url,
+                user_data.insert("comments_limit_to".into(), limit_to);
+                if let Some(count) = existing_comments_count {
+                    user_data.insert("comments_count".into(), count);
+                }
+                let comments_page_url = {
+                    let svc = properties
+                        .iter()
+                        .find_map(|p| {
+                            if let UrlProperties::Service(s) = p {
+                                Some(s.clone())
+                            } else {
+                                None
+                            }
+                        })
+                        .or_else(|| base_user_data.get("pawchive_profile_service").cloned())
+                        .unwrap_or_else(|| {
+                            url.split('/')
+                                .find(|seg| !seg.is_empty() && *seg != "api" && *seg != "v1" && *seg != "post")
+                                .unwrap_or("patreon")
+                                .to_string()
+                        });
+                    let uid = properties
+                        .iter()
+                        .find_map(|p| {
+                            if let UrlProperties::UserId(u) = p {
+                                Some(u.clone())
+                            } else {
+                                None
+                            }
+                        })
+                        .or_else(|| base_user_data.get("pawchive_profile_user_id").cloned())
+                        .unwrap_or_default();
+                    if !uid.is_empty() {
+                        format!("https://{SITE_ROOT}/{svc}/user/{uid}/post/{post_id}")
+                    } else {
+                        url.strip_suffix("/comments")
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| url.clone())
+                    }
+                };
+                out.push(ScraperDataReturn {
+                    job: shared_types::PluginJob {
+                        site: scraperdata.job.site.clone(),
+                        priority: shared_types::DEFAULT_PRIORITY - 2,
+                        param: vec![shared_types::ScraperParam::Url(shared_types::Url {
+                            url: comments_page_url,
+                            ..Default::default()
+                        })],
+                        user_data,
                         ..Default::default()
-                    })],
-                    user_data,
+                    },
                     ..Default::default()
-                },
-                ..Default::default()
-            });
+                });
+            } else {
+                out.push(ScraperDataReturn {
+                    job: shared_types::PluginJob {
+                        site: scraperdata.job.site.clone(),
+                        priority: scraperdata.job.priority,
+                        param: vec![shared_types::ScraperParam::Url(shared_types::Url {
+                            url: url.clone(),
+                            ..Default::default()
+                        })],
+                        user_data: base_user_data.clone(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+            }
         }
     }
 
@@ -181,30 +532,212 @@ pub fn parser_call_impl(
 
     let recursion = shared_types::helpers::is_recursion(&scraperdata.job.user_data);
 
+    let html_lower = text_input.to_ascii_lowercase();
+    let meta_content = |name: &str| -> Option<String> {
+        let needle = format!("<meta name=\"{}\" content=\"", name);
+        html_lower.find(&needle).and_then(|pos| {
+            let start = pos + needle.len();
+            text_input[start..]
+                .find('"')
+                .map(|end| text_input[start..start + end].to_string())
+        })
+    };
+    let profile_user = scraperdata
+        .job
+        .user_data
+        .get("pawchive_profile_user_id")
+        .cloned()
+        .or_else(|| meta_content("id"));
+    let profile_service = scraperdata
+        .job
+        .user_data
+        .get("pawchive_profile_service")
+        .cloned()
+        .or_else(|| meta_content("service"))
+        .unwrap_or_else(|| "patreon".to_string());
+
+    if let Some(profile_user) = profile_user {
+        let service = profile_service;
+        let user_tag = Tag {
+            name: profile_user.clone(),
+            namespace: pawchive_namespace("Pawchive_User_Id", "The Id of a user from pawchive"),
+        };
+        let has_name_in_db = client::tags_by_exact_name(profile_user.clone())
+            .ok()
+            .is_some_and(|tags| tags.iter().any(|(_, ns, _)| ns == "Pawchive_User_Name"));
+        let is_post_list_json = text_input.trim_start().starts_with('[');
+        let parsed_profile_json = serde_json::from_str::<ProfileItem>(text_input).ok();
+        let is_profile_json =
+            parsed_profile_json.is_some() || text_input.contains("\"public_id\"");
+        if is_profile_json || !is_post_list_json {
+            if !is_profile_json && has_name_in_db {
+                return vec![ScraperReturn::Nothing];
+            }
+            let mut profile_tags = vec![
+                PluginTag {
+                    tag: Tag {
+                        name: format!("https://{SITE_ROOT}/{}/user/{}", service, profile_user),
+                        namespace: pawchive_namespace(
+                            "Pawchive_User_Profile_Url",
+                            "Pawchive profile URL for the artist",
+                        ),
+                    },
+                    relates_to: Some(RelationContext {
+                        tag: user_tag.clone(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                PluginTag {
+                    tag: Tag {
+                        name: format!("https://{SITE_ROOT}/icons/{}/{}", service, profile_user),
+                        namespace: pawchive_namespace(
+                            "Pawchive_User_Avatar_Url",
+                            "Pawchive avatar image URL for the artist",
+                        ),
+                    },
+                    relates_to: Some(RelationContext {
+                        tag: user_tag.clone(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ];
+            if let Some(profile_json) = parsed_profile_json {
+                let display_name = if !profile_json.name.trim().is_empty() {
+                    profile_json.name.clone()
+                } else {
+                    profile_json.public_id.clone()
+                };
+                if !display_name.is_empty() {
+                    profile_tags.push(PluginTag {
+                        tag: Tag {
+                            name: display_name,
+                            namespace: pawchive_namespace(
+                                "Pawchive_User_Name",
+                                "The display name of the Pawchive artist",
+                            ),
+                        },
+                        relates_to: Some(RelationContext {
+                            tag: user_tag.clone(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    });
+                }
+            }
+            if let Some(pos) = html_lower.find("<meta name=\"artist_name\" content=\"") {
+                let start = pos + "<meta name=\"artist_name\" content=\"".len();
+                if let Some(end) = text_input[start..].find('"') {
+                    let name = &text_input[start..start + end];
+                    if !name.is_empty() {
+                        profile_tags.push(PluginTag {
+                            tag: Tag {
+                                name: name.to_string(),
+                                namespace: pawchive_namespace(
+                                    "Pawchive_User_Name",
+                                    "The display name of the Pawchive artist",
+                                ),
+                            },
+                            relates_to: Some(RelationContext {
+                                tag: user_tag.clone(),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
+            let avatar_url = format!("https://{SITE_ROOT}/icons/{}/{}", service, profile_user);
+            let mut files = HashSet::new();
+            files.insert(FileObject {
+                source: Some(FileSource::Url(avatar_url.clone())),
+                hash: vec![],
+                tag_list: vec![FileTagAction {
+                    operation: shared_types::TagOperation::Add,
+                    tags: vec![PluginTag {
+                        tag: user_tag.clone(),
+                        ..Default::default()
+                    }],
+                }],
+                skip_if: vec![],
+            });
+            return vec![ScraperReturn::Data(shared_types::ScraperObject {
+                files,
+                tags: profile_tags.into_iter().collect(),
+                ..Default::default()
+            })];
+        }
+    }
+
     if let Some(post_id) = scraperdata.job.user_data.get("comments_post_id") {
         let Some(limit_to) = scraperdata.job.user_data.get("comments_limit_to") else {
             return vec![ScraperReturn::Nothing];
         };
-        let Ok(comments) = serde_json::from_str::<Vec<CommentItem>>(text_input) else {
-            return vec![ScraperReturn::Nothing];
-        };
+
         let post_id_tag = Tag {
             name: post_id.clone(),
             namespace: pawchive_namespace("Pawchive_Post_Id", "A posts unique ID"),
         };
+        let post_edited_tag = Tag {
+            name: limit_to.clone(),
+            namespace: pawchive_namespace(
+                "Pawchive_Post_Edited",
+                "When a post was edited in Pawchive",
+            ),
+        };
+
+        let comments: Vec<CommentItem> = if let Ok(comments) =
+            serde_json::from_str::<Vec<CommentItem>>(text_input)
+        {
+            comments
+        } else if let Ok(comment) = serde_json::from_str::<CommentItem>(text_input) {
+            vec![comment]
+        } else {
+            return vec![ScraperReturn::Nothing];
+        };
+
+        // Check if any comment is new or has changed (edited timestamp/content)
+        let mut has_changes = false;
+        for comment in &comments {
+            let comment_ts = comment
+                .edited
+                .or(comment.published)
+                .or(comment.added)
+                .map(|f| f.to_string())
+                .unwrap_or_else(|| "NO_TS".to_string());
+            let scope_name = format!("{}_{}_{}", limit_to, comment.id, comment_ts);
+            let scope_tag = Tag {
+                name: scope_name,
+                namespace: pawchive_namespace(
+                    "Pawchive_Post_Comment_Scope",
+                    "Unique comment revision scope",
+                ),
+            };
+            match client::get_tag_file(scope_tag) {
+                Ok(Some(_)) => {}
+                _ => {
+                    has_changes = true;
+                    break;
+                }
+            }
+        }
+
+        if !has_changes {
+            return vec![ScraperReturn::Nothing];
+        }
+
         let tags: Vec<PluginTag> = comments
             .into_iter()
             .flat_map(|comment| {
+                let comment_ts = comment
+                    .edited
+                    .or(comment.published)
+                    .or(comment.added)
+                    .map(|f| f.to_string())
+                    .unwrap_or_else(|| "NO_TS".to_string());
                 let comment_scope = Tag {
-                    name: format!(
-                        "{}_{}_{}",
-                        limit_to,
-                        comment.id,
-                        comment
-                            .published
-                            .map(|f| f.to_string())
-                            .unwrap_or("CANNOT PARSE".to_string())
-                    ),
+                    name: format!("{}_{}_{}", limit_to, comment.id, comment_ts),
                     namespace: pawchive_namespace(
                         "Pawchive_Post_Comment_Scope",
                         "Unique comment revision scope",
@@ -212,77 +745,163 @@ pub fn parser_call_impl(
                 };
                 let scope_relation = RelationContext {
                     tag: post_id_tag.clone(),
-                    limit_to: Some(Tag {
-                        name: limit_to.clone(),
-                        namespace: pawchive_namespace(
-                            "Pawchive_Post_Edited",
-                            "When a post was editied in Pawchive",
-                        ),
-                    }),
+                    limit_to: Some(post_edited_tag.clone()),
                     ..Default::default()
                 };
-                let relation = RelationContext {
-                    tag: post_id_tag.clone(),
-                    limit_to: Some(comment_scope.clone()),
+                let comment_relation = RelationContext {
+                    tag: comment_scope.clone(),
+                    limit_to: Some(post_edited_tag.clone()),
                     ..Default::default()
                 };
-                let mut comment_tags = vec![
-                    PluginTag {
-                        tag: comment_scope,
-                        relates_to: Some(scope_relation),
-                        ..Default::default()
-                    },
-                    PluginTag {
+
+                let mut comment_tags = vec![PluginTag {
+                    tag: comment_scope.clone(),
+                    relates_to: Some(scope_relation),
+                    ..Default::default()
+                }];
+
+                // 1. Raw comment body
+                if !comment.content.is_empty() {
+                    comment_tags.push(PluginTag {
                         tag: Tag {
-                            name: comment.content,
+                            name: comment.content.clone(),
                             namespace: pawchive_namespace(
                                 "Pawchive_Post_Comment",
                                 "A comment on a Pawchive post",
                             ),
                         },
-                        relates_to: Some(relation.clone()),
+                        relates_to: Some(comment_relation.clone()),
                         ..Default::default()
-                    },
-                ];
+                    });
+
+                    // 2. Normalized comment body (plain text for URL extraction)
+                    if let Ok(normalized_content) =
+                        html2text::from_read(std::io::Cursor::new(&comment.content), 80)
+                        && !normalized_content.trim().is_empty()
+                    {
+                        comment_tags.push(PluginTag {
+                            tag: Tag {
+                                name: normalized_content,
+                                namespace: pawchive_namespace(
+                                    "Pawchive_Post_Comment_Normalized",
+                                    "Plain-text normalized comment body",
+                                ),
+                            },
+                            relates_to: Some(comment_relation.clone()),
+                            ..Default::default()
+                        });
+                    }
+                }
+
+                // 3. Comment ID
                 if !comment.id.is_empty() {
                     comment_tags.push(PluginTag {
                         tag: Tag {
-                            name: comment.id,
+                            name: comment.id.clone(),
                             namespace: pawchive_namespace(
                                 "Pawchive_Post_Comment_Id",
                                 "A comment's unique ID",
                             ),
                         },
-                        relates_to: Some(relation.clone()),
+                        relates_to: Some(comment_relation.clone()),
                         ..Default::default()
                     });
                 }
+
+                // 4. Commenter user ID
                 if !comment.commenter.is_empty() {
                     comment_tags.push(PluginTag {
                         tag: Tag {
-                            name: comment.commenter,
+                            name: comment.commenter.clone(),
                             namespace: pawchive_namespace(
                                 "Pawchive_Post_Comment_User",
-                                "The user who made a comment",
+                                "The user ID who made a comment",
                             ),
                         },
-                        relates_to: Some(relation.clone()),
+                        relates_to: Some(comment_relation.clone()),
                         ..Default::default()
                     });
                 }
+
+                // 5. Commenter display name
                 if !comment.commenter_name.is_empty() {
                     comment_tags.push(PluginTag {
                         tag: Tag {
-                            name: comment.commenter_name,
+                            name: comment.commenter_name.clone(),
                             namespace: pawchive_namespace(
                                 "Pawchive_Post_Comment_User_Name",
                                 "The display name of a comment author",
                             ),
                         },
-                        relates_to: Some(relation),
+                        relates_to: Some(comment_relation.clone()),
                         ..Default::default()
                     });
                 }
+
+                // 6. Comment timestamps (published, added, edited)
+                for (ts_val, ns_name, ns_desc) in [
+                    (
+                        comment.published,
+                        "Pawchive_Post_Comment_Published",
+                        "When the comment was published",
+                    ),
+                    (
+                        comment.added,
+                        "Pawchive_Post_Comment_Added",
+                        "When the comment was added",
+                    ),
+                    (
+                        comment.edited,
+                        "Pawchive_Post_Comment_Edited",
+                        "When the comment was last edited",
+                    ),
+                ] {
+                    if let Some(ts) = ts_val {
+                        comment_tags.push(PluginTag {
+                            tag: Tag {
+                                name: ts.to_string(),
+                                namespace: pawchive_namespace(ns_name, ns_desc),
+                            },
+                            relates_to: Some(comment_relation.clone()),
+                            ..Default::default()
+                        });
+                    }
+                }
+
+                // 7. Parent comment ID if present
+                if let Some(parent_id) = comment.parent_id.as_ref().filter(|s| !s.is_empty()) {
+                    comment_tags.push(PluginTag {
+                        tag: Tag {
+                            name: parent_id.clone(),
+                            namespace: pawchive_namespace(
+                                "Pawchive_Post_Comment_Parent_Id",
+                                "Parent comment ID if this is a reply",
+                            ),
+                        },
+                        relates_to: Some(comment_relation.clone()),
+                        ..Default::default()
+                    });
+                }
+
+                // 8. Attachments on the comment
+                for attachment in comment.attachments.iter().flatten() {
+                    if let Some(ref attachment_path) = attachment.path {
+                        let file_url =
+                            format!("https://file.{SITE_ROOT}/data{}", attachment_path);
+                        comment_tags.push(PluginTag {
+                            tag: Tag {
+                                name: file_url,
+                                namespace: pawchive_namespace(
+                                    "source_url",
+                                    "A source URL attached to the comment",
+                                ),
+                            },
+                            relates_to: Some(comment_relation.clone()),
+                            ..Default::default()
+                        });
+                    }
+                }
+
                 comment_tags
             })
             .collect();
@@ -301,7 +920,74 @@ pub fn parser_call_impl(
         posts.push(post);
     }
 
+    let had_posts = !posts.is_empty();
     for post in posts {
+        if let Some(search_q) = scraperdata.job.user_data.get("pawchive_search_query")
+            && !search_q.is_empty()
+        {
+            let user_tag = Tag {
+                name: post.user.clone(),
+                namespace: pawchive_namespace("Pawchive_User_Id", "The Id of a user from pawchive"),
+            };
+            tags.insert(PluginTag {
+                tag: Tag {
+                    name: search_q.clone(),
+                    namespace: pawchive_namespace(
+                        "Pawchive_Search_Query",
+                        "Search query that matched this artist",
+                    ),
+                },
+                relates_to: Some(RelationContext {
+                    tag: user_tag.clone(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            let profile_url = format!("https://{SITE_ROOT}/{}/user/{}", post.service, post.user);
+            let avatar_url = format!("https://{SITE_ROOT}/icons/{}/{}", post.service, post.user);
+            for (ns_name, ns_desc, val) in [
+                (
+                    "Pawchive_User_Profile_Url",
+                    "Pawchive profile URL for the artist",
+                    profile_url.clone(),
+                ),
+                (
+                    "Pawchive_User_Avatar_Url",
+                    "Pawchive avatar image URL for the artist",
+                    avatar_url,
+                ),
+            ] {
+                tags.insert(PluginTag {
+                    tag: Tag {
+                        name: val,
+                        namespace: pawchive_namespace(ns_name, ns_desc),
+                    },
+                    relates_to: Some(RelationContext {
+                        tag: user_tag.clone(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                });
+            }
+            let mut profile_data = BTreeMap::new();
+            profile_data.insert("pawchive_profile_user_id".into(), post.user.clone());
+            profile_data.insert("pawchive_profile_service".into(), post.service.clone());
+            jobs.insert(ScraperDataReturn {
+                job: PluginJob {
+                    priority: DEFAULT_PRIORITY - 3,
+                    site: scraperdata.job.site.clone(),
+                    param: vec![ScraperParam::Url(shared_types::Url {
+                        url: profile_url,
+                        ..Default::default()
+                    })],
+                    user_data: profile_data,
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            continue;
+        }
+
         let correct_timestamp = if let Some(edited_timestamp) = post.edited {
             edited_timestamp
         } else {
@@ -334,13 +1020,72 @@ pub fn parser_call_impl(
             ..Default::default()
         };
 
-        if recursion {
+        // Adds profile photo & profile URL tags for the artist
+        let profile_url = format!("https://{SITE_ROOT}/{}/user/{}", post.service, post.user);
+        let avatar_url = format!("https://{SITE_ROOT}/icons/{}/{}", post.service, post.user);
+        for (ns_name, ns_desc, val) in [
+            (
+                "Pawchive_User_Profile_Url",
+                "Pawchive profile URL for the artist",
+                profile_url,
+            ),
+            (
+                "Pawchive_User_Avatar_Url",
+                "Pawchive avatar image URL for the artist",
+                avatar_url,
+            ),
+        ] {
+            tags.insert(PluginTag {
+                tag: Tag {
+                    name: val,
+                    namespace: pawchive_namespace(ns_name, ns_desc),
+                },
+                relates_to: Some(RelationContext {
+                    tag: Tag {
+                        name: post.user.clone(),
+                        namespace: pawchive_namespace("Pawchive_User_Id", "The Id of a user from pawchive"),
+                    },
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+        }
+
+        // Only queue profile fetch if the artist_name does not exist in the db yet
+        let has_artist_name = client::tags_by_exact_name(post.user.clone())
+            .ok()
+            .is_some_and(|tags| tags.iter().any(|(_, ns, _)| ns == "Pawchive_User_Name"));
+        if !has_artist_name {
+            let mut profile_data = BTreeMap::new();
+            profile_data.insert("pawchive_profile_user_id".into(), post.user.clone());
+            profile_data.insert("pawchive_profile_service".into(), post.service.clone());
+            jobs.insert(ScraperDataReturn {
+                job: PluginJob {
+                    priority: DEFAULT_PRIORITY - 3,
+                    site: scraperdata.job.site.clone(),
+                    param: vec![ScraperParam::Url(shared_types::Url {
+                        url: format!("https://{SITE_ROOT}/{}/user/{}", post.service, post.user),
+                        ..Default::default()
+                    })],
+                    user_data: profile_data,
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+        }
+
+
+
+        if recursion && post.comment_count != Some(0) {
             let mut user_data = BTreeMap::new();
             user_data.insert("comments_post_id".into(), post.id.clone());
             user_data.insert(
                 "comments_limit_to".into(),
                 format!("{}_{}", post.id, correct_timestamp),
             );
+            if let Some(count) = post.comment_count {
+                user_data.insert("comments_count".into(), count.to_string());
+            }
             jobs.insert(ScraperDataReturn {
                 job: PluginJob {
                     priority: DEFAULT_PRIORITY - 2,
@@ -421,12 +1166,29 @@ pub fn parser_call_impl(
                     },
                 },
                 limit_to: Some(Tag {
-                    name: post.user,
+                    name: post.user.clone(),
                     namespace: GenericNamespaceObj {
                         name: "Pawchive_User_Id".into(),
                         description: Some("The Id of a user from pawchive".into()),
                     },
                 }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+
+        // Also directly relate Pawchive_Post_Id -> Pawchive_User_Id (limited to post_edited)
+        tags.insert(PluginTag {
+            tag: Tag {
+                name: post.id.to_string(),
+                namespace: pawchive_namespace("Pawchive_Post_Id", "A posts unique ID"),
+            },
+            relates_to: Some(RelationContext {
+                tag: Tag {
+                    name: post.user.clone(),
+                    namespace: pawchive_namespace("Pawchive_User_Id", "The Id of a user from pawchive"),
+                },
+                limit_to: Some(post_edited.clone()),
                 ..Default::default()
             }),
             ..Default::default()
@@ -449,6 +1211,21 @@ pub fn parser_call_impl(
                     ..Default::default()
                 });
             }
+        }
+
+        // Relates the post id to the comment count if provided by the API
+        if let Some(comment_count) = post.comment_count {
+            tags.insert(PluginTag {
+                tag: Tag {
+                    name: comment_count.to_string(),
+                    namespace: pawchive_namespace(
+                        "Pawchive_Post_Comment_Count",
+                        "Number of comments on a Pawchive post",
+                    ),
+                },
+                relates_to: Some(post_relate.clone()),
+                ..Default::default()
+            });
         }
 
         /*  // Keep comments scoped to this post revision. A comment tag without
@@ -512,30 +1289,51 @@ pub fn parser_call_impl(
             }
         }*/
 
-        for (idx, attachment) in post.attachments.iter().enumerate() {
+        let all_post_files: Vec<&FileInfo> = std::iter::once(&post.file)
+            .filter(|f| f.path.is_some())
+            .chain(post.attachments.iter().filter(|a| a.path.is_some()))
+            .collect();
+
+        for (idx, attachment) in all_post_files.into_iter().enumerate() {
             if let Some(ref attachment_path) = attachment.path {
-                let file_url = format!("https://file.{SITE_ROOT}/data{}", attachment_path);
-                let mut tags = vec![PluginTag {
-                    tag: Tag {
-                        name: file_url.clone(),
-                        namespace: GenericNamespaceObj {
-                            name: "source_url".into(),
-                            description: Some("A source for a file".into()),
-                        },
-                    },
-                    relates_to: Some(RelationContext {
+                let file_url = build_pawchive_file_url(
+                    attachment.server.as_deref(),
+                    attachment_path,
+                );
+                let mut tags = vec![
+                    PluginTag {
                         tag: Tag {
-                            name: idx.to_string(),
+                            name: file_url.clone(),
                             namespace: GenericNamespaceObj {
-                                name: "Pawchive_Attachment_Position".into(),
-                                description: Some("Where in the post was the file at".into()),
+                                name: "source_url".into(),
+                                description: Some("A source for a file".into()),
                             },
                         },
-                        limit_to: Some(post_edited.clone()),
+                        relates_to: Some(RelationContext {
+                            tag: Tag {
+                                name: idx.to_string(),
+                                namespace: GenericNamespaceObj {
+                                    name: "Pawchive_Attachment_Position".into(),
+                                    description: Some("Where in the post was the file at".into()),
+                                },
+                            },
+                            limit_to: Some(post_edited.clone()),
+                            ..Default::default()
+                        }),
                         ..Default::default()
-                    }),
-                    ..Default::default()
-                }];
+                    },
+                    PluginTag {
+                        tag: Tag {
+                            name: file_url.clone(),
+                            namespace: GenericNamespaceObj {
+                                name: "source_url".into(),
+                                description: Some("A source for a file".into()),
+                            },
+                        },
+                        relates_to: Some(post_relate.clone()),
+                        ..Default::default()
+                    },
+                ];
                 if let Some(attachment_name) = attachment.name.clone() {
                     tags.push(PluginTag {
                         tag: Tag {
@@ -575,6 +1373,48 @@ pub fn parser_call_impl(
                     });
                 }
             }
+        }
+    }
+
+    // #2: chain the next listing page only when this page had posts, so an
+    // empty page stops the paging (small creators cost 1 request, not 6).
+    if had_posts
+        && let Some(ScraperParam::Url(u)) =
+            scraperdata.job.param.iter().find(|p| matches!(p, ScraperParam::Url(_)))
+        && let Some(off) = u
+            .url
+            .split("o=")
+            .nth(1)
+            .and_then(|s| s.split('&').next())
+            .and_then(|s| s.parse::<u64>().ok())
+    {
+        let next = off + 50;
+        if next < URL_GEN_MAX as u64 {
+            let mut ud = scraperdata.job.user_data.clone();
+            ud.insert("pawchive_profile_fetched".into(), "1".into());
+            let svc = ud
+                .get("pawchive_profile_service")
+                .cloned()
+                .unwrap_or_default();
+            let uid = ud
+                .get("pawchive_profile_user_id")
+                .cloned()
+                .unwrap_or_default();
+            jobs.insert(ScraperDataReturn {
+                job: PluginJob {
+                    site: scraperdata.job.site.clone(),
+                    priority: scraperdata.job.priority,
+                    param: vec![ScraperParam::Url(shared_types::Url {
+                        url: format!(
+                            "https://{SITE_ROOT}/api/v1/{svc}/user/{uid}?o={next}"
+                        ),
+                        ..Default::default()
+                    })],
+                    user_data: ud,
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
         }
     }
 
@@ -752,84 +1592,260 @@ fn pawchive_namespace(name: &str, description: &str) -> GenericNamespaceObj {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-pub struct PostItem {
-    pub id: String,
-    pub user: String,
-    pub service: String,
-    pub title: String,
-    pub content: String,
-    pub embed: HashMap<String, serde_json::Value>, // Handles empty object {}
-    pub shared_file: bool,
-
-    #[serde(deserialize_with = "deserialize_datetime_to_timestamp")]
-    pub added: Option<i64>,
-
-    #[serde(deserialize_with = "deserialize_datetime_to_timestamp")]
-    pub published: Option<i64>,
-
-    #[serde(deserialize_with = "deserialize_datetime_to_timestamp")]
-    pub edited: Option<i64>,
-
-    pub attachments: Vec<FileInfo>,
-    pub poll: Option<serde_json::Value>,
-    pub captions: Option<serde_json::Value>,
-    pub tags: Option<String>,
+fn build_pawchive_file_url(server: Option<&str>, attachment_path: &str) -> String {
+    if attachment_path.starts_with("http") {
+        return attachment_path.to_string();
+    }
+    let raw_server = server.unwrap_or("file.pawchive.pw");
+    let clean_server = raw_server
+        .strip_prefix("https://")
+        .or_else(|| raw_server.strip_prefix("http://"))
+        .unwrap_or(raw_server)
+        .trim_end_matches('/');
+    format!("https://{}/data{}", clean_server, attachment_path)
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct ProfileItem {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub service: String,
+    #[serde(default)]
+    pub public_id: String,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct PostItem {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub user: String,
+    #[serde(default)]
+    pub service: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default, alias = "substring", alias = "content")]
+    pub content: String,
+    #[serde(default)]
+    pub embed: HashMap<String, serde_json::Value>, // Handles empty object {}
+    #[serde(default)]
+    pub shared_file: bool,
+
+    #[serde(default, deserialize_with = "deserialize_datetime_to_timestamp")]
+    pub added: Option<i64>,
+
+    #[serde(default, deserialize_with = "deserialize_datetime_to_timestamp")]
+    pub published: Option<i64>,
+
+    #[serde(default, deserialize_with = "deserialize_datetime_to_timestamp")]
+    pub edited: Option<i64>,
+
+    #[serde(default)]
+    pub attachments: Vec<FileInfo>,
+    #[serde(default)]
+    pub file: FileInfo,
+    #[serde(default)]
+    pub poll: Option<serde_json::Value>,
+    #[serde(default)]
+    pub captions: Option<serde_json::Value>,
+    #[serde(default)]
+    pub tags: Option<String>,
+    #[serde(default)]
+    pub comment_count: Option<u64>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct FileInfo {
     pub name: Option<String>,
     pub path: Option<String>,
+    pub server: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct CommentItem {
+    #[serde(default)]
     pub id: String,
     #[serde(default)]
     pub commenter: String,
     #[serde(default)]
     pub commenter_name: String,
+    #[serde(default)]
     pub content: String,
-    #[serde(deserialize_with = "deserialize_datetime_to_timestamp")]
+    #[serde(default, deserialize_with = "deserialize_datetime_to_timestamp")]
+    pub added: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_datetime_to_timestamp")]
     pub published: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_datetime_to_timestamp")]
+    pub edited: Option<i64>,
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    #[serde(default)]
+    pub attachments: Option<Vec<FileInfo>>,
 }
 
 /// Helper function to parse ISO 8601 strings into Unix timestamps (i64)
-/// Gemini slop coded
 fn deserialize_datetime_to_timestamp<'de, D>(
-    deserializer: D, // Removed `Option<>` wrapper here
+    deserializer: D,
 ) -> Result<Option<i64>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    // Since serde's deserialize_with for an Option field might pass a null/absent value
-    // depending on attributes, or if you want to handle optional strings:
-    // If the field itself is `Option<i64>`, you can use `serde::Deserialize::deserialize(deserializer)?`
-    // wrapped in an Option helper, or handle it via `Option::deserialize`.
-
     let s = match Option::<String>::deserialize(deserializer)? {
-        Some(s) => s,
-        None => return Ok(None),
+        Some(s) if !s.trim().is_empty() => s,
+        _ => return Ok(None),
     };
 
-    // 1. Try parsing with fractional seconds (e.g., "2026-06-10T20:53:57.257638")
     if let Ok(naive_dt) = NaiveDateTime::parse_from_str(&s, "%Y-%m-%dT%H:%M:%S%.f") {
         return Ok(Some(naive_dt.and_utc().timestamp()));
     }
-
-    // 2. Try parsing without fractional seconds (e.g., "2026-08-01T22:27:46")
     if let Ok(naive_dt) = NaiveDateTime::parse_from_str(&s, "%Y-%m-%dT%H:%M:%S") {
         return Ok(Some(naive_dt.and_utc().timestamp()));
     }
-
-    // 3. Fallback to full RFC3339/ISO 8601 with timezone if present
     if let Ok(dt) = DateTime::parse_from_rfc3339(&s) {
         return Ok(Some(dt.with_timezone(&Utc).timestamp()));
     }
+    Ok(None)
+}
 
-    Err(serde::de::Error::custom(format!(
-        "Failed to parse '{}' as a valid date-time",
-        s
-    )))
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_build_pawchive_file_url() {
+        assert_eq!(
+            build_pawchive_file_url(Some("https://n2.pawchive.pw"), "/2be/37/abc.jpg"),
+            "https://n2.pawchive.pw/data/2be/37/abc.jpg"
+        );
+        assert_eq!(
+            build_pawchive_file_url(Some("n1.pawchive.pw/"), "/1ed/f9/def.gif"),
+            "https://n1.pawchive.pw/data/1ed/f9/def.gif"
+        );
+        assert_eq!(
+            build_pawchive_file_url(None, "https://file.pawchive.pw/data/a/b.jpg"),
+            "https://file.pawchive.pw/data/a/b.jpg"
+        );
+    }
+
+    #[test]
+    fn test_versioned_comments_parsing() {
+        let json = r#"[{"id":"c101","commenter":"u999","commenter_name":"Alice","content":"<p>Hello <b>world</b></p>","published":"2026-06-10T20:53:57.257638","edited":"2026-06-11T10:00:00","parent_id":"c100","attachments":[{"name":"pic.png","path":"/a/b/c.png"}]}]"#;
+        let mut user_data = BTreeMap::new();
+        user_data.insert("comments_post_id".into(), "p55".into());
+        user_data.insert("comments_limit_to".into(), "p55_1781124000".into());
+        let data = ScraperDataReturn {
+            job: PluginJob {
+                site: "pawchive".into(),
+                param: vec![],
+                user_data,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let out = parser_call_impl(json, "https://pawchive.pw/api/v1/patreon/user/u1/post/p55/comments", &data);
+        assert_eq!(out.len(), 1);
+        match &out[0] {
+            ScraperReturn::Data(obj) => {
+                assert!(obj.tags.iter().any(|t| t.tag.name == "p55_1781124000_c101_1781172000"
+                    && t.tag.namespace.name == "Pawchive_Post_Comment_Scope"));
+                assert!(obj.tags.iter().any(|t| t.tag.name == "c101"
+                    && t.tag.namespace.name == "Pawchive_Post_Comment_Id"));
+                assert!(obj.tags.iter().any(|t| t.tag.name == "Alice"
+                    && t.tag.namespace.name == "Pawchive_Post_Comment_User_Name"));
+                assert!(obj.tags.iter().any(|t| t.tag.name == "c100"
+                    && t.tag.namespace.name == "Pawchive_Post_Comment_Parent_Id"));
+                assert!(obj.tags.iter().any(|t| t.tag.name == "https://file.pawchive.pw/data/a/b/c.png"
+                    && t.tag.namespace.name == "source_url"));
+            }
+            other => panic!("expected Data, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_post_list_parsing_and_user_relations() {
+        let json = r#"[{"id":"173999717","user":"35150295","service":"patreon","title":"Happy Halloween from Mina","content":"<p>Hello everybody!</p>","embed":{},"shared_file":false,"added":"2026-11-01T11:00:00","published":"2026-10-31T22:13:14","edited":"2026-10-31T22:13:14","file":{"name":"still.jpg","path":"/2be/37/be375f6e69c06c71.jpg"},"attachments":[{"name":"still.jpg","path":"/2be/37/be375f6e69c06c71.jpg"}],"poll":null,"captions":null,"tags":null}]"#;
+        let data = ScraperDataReturn {
+            job: PluginJob {
+                site: "pawchive".into(),
+                param: vec![ScraperParam::Url(shared_types::Url {
+                    url: "https://pawchive.pw/api/v1/patreon/user/35150295?o=0".into(),
+                    ..Default::default()
+                })],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let out = parser_call_impl(json, "https://pawchive.pw/api/v1/patreon/user/35150295?o=0", &data);
+        assert_eq!(out.len(), 1);
+        match &out[0] {
+            ScraperReturn::Data(obj) => {
+                assert!(obj.tags.iter().any(|t| {
+                    t.tag.name == "173999717"
+                        && t.tag.namespace.name == "Pawchive_Post_Id"
+                        && t.relates_to.as_ref().is_some_and(|r| {
+                            r.limit_to.as_ref().is_some_and(|l| {
+                                l.name == "35150295" && l.namespace.name == "Pawchive_User_Id"
+                            })
+                        })
+                }));
+                assert!(obj.tags.iter().any(|t| {
+                    t.tag.name == "173999717"
+                        && t.tag.namespace.name == "Pawchive_Post_Id"
+                        && t.relates_to.as_ref().is_some_and(|r| {
+                            r.tag.name == "35150295" && r.tag.namespace.name == "Pawchive_User_Id"
+                        })
+                }));
+                assert!(obj.tags.iter().any(|t| {
+                    t.tag.name == "https://pawchive.pw/icons/patreon/35150295"
+                        && t.tag.namespace.name == "Pawchive_User_Avatar_Url"
+                        && t.relates_to.as_ref().is_some_and(|r| {
+                            r.tag.name == "35150295" && r.tag.namespace.name == "Pawchive_User_Id"
+                        })
+                }));
+                assert!(!obj.files.is_empty());
+            }
+            other => panic!("expected Data, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_profile_page_parsing() {
+        let html = r#"<html><head><meta name="id" content="35150295"><meta name="service" content="patreon"><meta name="artist_name" content="Nagoonimation"></head></html>"#;
+        let mut user_data = BTreeMap::new();
+        user_data.insert("pawchive_profile_user_id".into(), "35150295".into());
+        user_data.insert("pawchive_profile_service".into(), "patreon".into());
+        let data = ScraperDataReturn {
+            job: PluginJob {
+                site: "pawchive".into(),
+                param: vec![],
+                user_data,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let out = parser_call_impl(html, "https://pawchive.pw/patreon/user/35150295", &data);
+        assert_eq!(out.len(), 1);
+        match &out[0] {
+            ScraperReturn::Data(obj) => {
+                assert!(obj.tags.iter().any(|t| {
+                    t.tag.name == "Nagoonimation"
+                        && t.tag.namespace.name == "Pawchive_User_Name"
+                }));
+                assert!(obj.tags.iter().any(|t| {
+                    t.tag.name == "https://pawchive.pw/patreon/user/35150295"
+                        && t.tag.namespace.name == "Pawchive_User_Profile_Url"
+                }));
+                assert!(obj.tags.iter().any(|t| {
+                    t.tag.name == "https://pawchive.pw/icons/patreon/35150295"
+                        && t.tag.namespace.name == "Pawchive_User_Avatar_Url"
+                }));
+            }
+            other => panic!("expected Data, got {other:?}"),
+        }
+    }
 }

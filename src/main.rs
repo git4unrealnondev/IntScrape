@@ -20,7 +20,7 @@ use intscrape::{
     db::{
         SYSTEM_DATABASE_BACKUP_SITE, SYSTEM_DATABASE_SLURP_SITE, SYSTEM_FILE_HASH_SITE,
         SYSTEM_FILE_IMPORT_SITE, SYSTEM_FILE_SIZE_SITE, SYSTEM_STORAGE_CHECK_SITE,
-        turso::TursoDatabase,
+        TursoDatabase,
     },
     ipc::IpcServer,
     plugins::PluginManager,
@@ -41,7 +41,7 @@ const JOB_PROCESSING_CHUNK_SIZE: usize = 256;
 /// The spawner only polls the database for new jobs when a site's in-memory
 /// backlog (queued + running) drops below this. Keeps the expensive
 /// ready-jobs scan off the database while sites still hold plenty of work.
-const JOB_REFILL_WATERMARK: usize = JOB_PROCESSING_CHUNK_SIZE;
+//const JOB_PROCESSING_CHUNK_SIZE: usize = JOB_PROCESSING_CHUNK_SIZE;
 /// System-job sites are polled only every Nth spawner cycle (1s each), so
 /// maintenance checks do not drive the expensive jobs scan every second.
 const SYSTEM_JOB_POLL_INTERVAL: u64 = 10;
@@ -204,7 +204,7 @@ async fn run_app() -> Result<(), Box<dyn Error + Send + Sync>> {
             // ready-jobs query walks a large index over millions of rows, so
             // polling it every second while hundreds of jobs are already
             // queued/running is pure overhead. Each site is topped up to
-            // `JOB_REFILL_WATERMARK` jobs; sites still holding at least that
+            // `JOB_PROCESSING_CHUNK_SIZE` jobs; sites still holding at least that
             // much work are skipped entirely this pass. System-job sites are
             // polled on a slower cadence so maintenance keeps moving without
             // driving the expensive scan every second.
@@ -212,12 +212,12 @@ async fn run_app() -> Result<(), Box<dyn Error + Send + Sync>> {
             let mut refill_sites = Vec::new();
             for site in plugin_manager_clone.get_storage_sites() {
                 let backlog = download_manager_clone.in_memory_job_count(&site).await;
-                if backlog < JOB_REFILL_WATERMARK {
-                    let need = JOB_REFILL_WATERMARK - backlog;
+                if backlog < JOB_PROCESSING_CHUNK_SIZE {
+                    let need = JOB_PROCESSING_CHUNK_SIZE - backlog;
                     refill_sites.push((site, need));
                 }
             }
-            let poll_system_jobs = poll_cycle % SYSTEM_JOB_POLL_INTERVAL == 0;
+            let poll_system_jobs = poll_cycle.is_multiple_of(SYSTEM_JOB_POLL_INTERVAL);
             if poll_system_jobs {
                 for site in [
                     SYSTEM_DATABASE_BACKUP_SITE.to_string(),

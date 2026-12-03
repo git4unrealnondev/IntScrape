@@ -1,4 +1,4 @@
-use crate::db::turso::TursoDatabase;
+use crate::db::TursoDatabase;
 use crate::plugins::PluginManager;
 use client::channel_socket_path;
 use interprocess::local_socket::ToFsName;
@@ -215,7 +215,7 @@ mod tests {
     // serialize tests that share the same IPC sockets.
     #![allow(clippy::await_holding_lock)]
     use super::{ACCEPTED_CHANNELS, CHANNEL_CONCURRENCY, IpcServer};
-    use crate::db::turso::TursoDatabase;
+    use crate::db::TursoDatabase;
     use crate::plugins::PluginManager;
     use client::{channel_socket_path, init_data_request_async_on_channel, ipc_channel_count};
     use interprocess::local_socket::{GenericFilePath, ToFsName, tokio::prelude::*};

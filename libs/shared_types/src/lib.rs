@@ -1329,6 +1329,73 @@ pub mod helpers {
         ))
     }
 
+    /// Marker key set on a job's `user_data` to flag a CSV-dump import
+    /// download: the job's param is a direct file URL (built from the post's
+    /// md5 + extension) and the parser should re-emit that file carrying the
+    /// CSV metadata instead of scraping a `posts.json` page. The host treats
+    /// it like `INTSCRAPE_REDOWNLOAD` for the "don't url_dump / don't fetch
+    /// the URL as text" fast path (see `manager::run_scraper`), but — unlike
+    /// redownload — it still goes through normal hash/source dedup so an
+    /// already-present file just gets the tags attached.
+    pub const CSV_IMPORT: &str = "INTSCRAPE_CSV_IMPORT";
+    /// md5 of the post whose file URL is being imported (the `FileObject`
+    /// hash emitted by [`csv_import_return`]).
+    pub const CSV_IMPORT_HASH: &str = "INTSCRAPE_CSV_IMPORT_HASH";
+    /// hex(bitcode(`Vec<PluginTag>`)) of the CSV metadata to attach to the
+    /// downloaded file.
+    pub const CSV_IMPORT_TAGS: &str = "INTSCRAPE_CSV_IMPORT_TAGS";
+
+    /// Build the `user_data` map for a CSV-import download job: the
+    /// [`CSV_IMPORT`] marker, the post md5 and the hex-encoded metadata tags.
+    pub fn csv_import_user_data(
+        md5: &str,
+        tags: &[super::PluginTag],
+    ) -> BTreeMap<String, String> {
+        BTreeMap::from([
+            (CSV_IMPORT.to_string(), "true".to_string()),
+            (CSV_IMPORT_HASH.to_string(), md5.to_string()),
+            (
+                CSV_IMPORT_TAGS.to_string(),
+                hex::encode(bitcode::encode(&tags.to_vec())),
+            ),
+        ])
+    }
+
+    /// The CSV-import counterpart to [`redownload_return`]: re-emit the file
+    /// for `source_url` keyed by the post's md5, carrying the CSV metadata
+    /// tags decoded from `user_data`. Returns `None` when the job is not a
+    /// CSV-import job (no [`CSV_IMPORT_HASH`]).
+    pub fn csv_import_return(
+        source_url: &str,
+        user_data: &BTreeMap<String, String>,
+    ) -> Option<Vec<ScraperReturn>> {
+        let md5 = user_data.get(CSV_IMPORT_HASH)?;
+        let tags: Vec<super::PluginTag> = user_data
+            .get(CSV_IMPORT_TAGS)
+            .and_then(|encoded| hex::decode(encoded).ok())
+            .and_then(|bytes| bitcode::decode(&bytes).ok())
+            .unwrap_or_default();
+        let tag_list = if tags.is_empty() {
+            Vec::new()
+        } else {
+            vec![FileTagAction {
+                operation: super::TagOperation::Add,
+                tags,
+            }]
+        };
+        let file = FileObject {
+            source: Some(FileSource::Url(source_url.to_string())),
+            hash: vec![HashesSupported::Md5(md5.clone())],
+            tag_list,
+            ..Default::default()
+        };
+        Some(finalize(
+            HashSet::from([file]),
+            HashSet::new(),
+            HashSet::new(),
+        ))
+    }
+
     /// Single-URL job for `url_dump` implementations.
     pub fn job_for(
         site: &str,

@@ -301,6 +301,32 @@ pub fn get_tag_file_async(
 > {
     crate::init_data_request_async(crate::SupportedDBRequests::GetTagFile(tag))
 }
+/// Exact-name tag lookup across every namespace.
+///
+/// Returns `(tag_id, namespace_name, count)` for every tag whose name
+/// equals `name` exactly, ordered by descending count. The webui uses this
+/// in place of a name-only GLOBAL search to show the real per-namespace
+/// matches.
+#[allow(clippy::too_many_arguments)]
+pub fn tags_by_exact_name(
+    name: String,
+) -> Result<Vec<(u64, String, u64)>, Box<dyn std::error::Error>> {
+    crate::init_data_request(crate::SupportedDBRequests::TagsByExactName(name))
+}
+/// Exact-name tag lookup across every namespace.
+///
+/// Returns `(tag_id, namespace_name, count)` for every tag whose name
+/// equals `name` exactly, ordered by descending count. The webui uses this
+/// in place of a name-only GLOBAL search to show the real per-namespace
+/// matches.
+#[allow(clippy::too_many_arguments)]
+pub fn tags_by_exact_name_async(
+    name: String,
+) -> impl std::future::Future<
+    Output = Result<Vec<(u64, String, u64)>, Box<dyn std::error::Error + Send + Sync>>,
+> {
+    crate::init_data_request_async(crate::SupportedDBRequests::TagsByExactName(name))
+}
 ///
 /// Gets all `file_ids` with tags that have namespace id
 ///
@@ -685,6 +711,29 @@ pub fn get_tag_id_bulk_async(
 ) -> impl std::future::Future<Output = Result<HashMap<u64, Tag>, Box<dyn std::error::Error + Send + Sync>>>
 {
     crate::init_data_request_async(crate::SupportedDBRequests::GetTagIds(tags))
+}
+///
+/// Moves every relationship and parent edge from one tag id to another,
+/// merging the two tags. The emptied source tag is left in place (a
+/// separate cleanup pass reaps empty tags). Returns the number of
+/// relationship rows moved onto the destination.
+///
+#[allow(clippy::too_many_arguments)]
+pub fn tag_move_id_to_id(from_id: u64, to_id: u64) -> Result<usize, Box<dyn std::error::Error>> {
+    crate::init_data_request(crate::SupportedDBRequests::TagMoveIdToId(from_id, to_id))
+}
+///
+/// Moves every relationship and parent edge from one tag id to another,
+/// merging the two tags. The emptied source tag is left in place (a
+/// separate cleanup pass reaps empty tags). Returns the number of
+/// relationship rows moved onto the destination.
+///
+#[allow(clippy::too_many_arguments)]
+pub fn tag_move_id_to_id_async(
+    from_id: u64,
+    to_id: u64,
+) -> impl std::future::Future<Output = Result<usize, Box<dyn std::error::Error + Send + Sync>>> {
+    crate::init_data_request_async(crate::SupportedDBRequests::TagMoveIdToId(from_id, to_id))
 }
 ///
 /// Marks a url as being dead in the db

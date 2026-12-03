@@ -3,11 +3,12 @@
 //! Attaches the data from a site's CSV dump to files that were already
 //! downloaded: each post is matched to an existing file by its md5 and its
 //! tags/metadata are added to that file. Posts whose file was never
-//! downloaded do not get metadata attached here — instead a `posts.json`
-//! search job is spawned (mirroring the live parser's parent/child job
-//! format: `?tags=~id:{id}+status:any`, ten ids per job, `recursion=false`)
-//! so the normal scrape pipeline downloads the file and the live plugin
-//! attaches its metadata. The importer itself never downloads anything.
+//! downloaded do not get metadata attached here — instead a direct CDN file
+//! URL is built from the post's md5 + file extension and a download job is
+//! spawned for it (`INTSCRAPE_CSV_IMPORT` marker, the CSV metadata riding
+//! in `user_data`). When the downloader fetches that file the live plugin
+//! re-emits it with the CSV tags attached, so even posts since deleted from
+//! the site get their metadata. The importer itself never downloads anything.
 //!
 //! Controlled from the webui Settings page through per-site settings
 //! (plugin name = the site's `Display`, i.e. `E621` / `E6AI` / `Blep` /
@@ -42,10 +43,6 @@ use super::{NsIdent, Site, nsobjplg};
 /// Rows processed per database round trip.
 const BATCH_SIZE: usize = 1000;
 
-/// Posts per spawned `posts.json` search job, matching the live parser's
-/// `posts_to_search` chunking (see `parser_call` in lib.rs).
-const JOB_ID_CHUNK: usize = 10;
-
 static STARTED: AtomicBool = AtomicBool::new(false);
 
 /// Entry point called from `on_start`.
@@ -56,7 +53,13 @@ pub fn run() {
     if STARTED.swap(true, Ordering::SeqCst) {
         return;
     }
-    for site in [Site::E6, Site::E6AI, Site::Blep, Site::FloofGens] {
+    for site in [
+        Site::E6,
+        Site::E926,
+        Site::E6AI,
+        Site::Blep,
+        Site::FloofGens,
+    ] {
         if let Err(error) = run_site(&site) {
             let _ = client::log_silent(format!("e6 csv import {site}: failed: {error}"));
         }
@@ -113,7 +116,7 @@ fn run_site(site: &Site) -> Result<(), Box<dyn Error>> {
     let _ = client::log_silent(format!(
         "e6 csv import {site}: finished (completed: {completed}) — \
          {} rows seen, {} invalid, {} matched to a downloaded file, \
-         {} unmatched ({} search jobs queued for the downloader).",
+         {} unmatched ({} file-URL download jobs queued for the downloader).",
         stats.rows_seen, stats.invalid, stats.matched, stats.unmatched, stats.jobs_queued,
     ));
 
@@ -146,6 +149,7 @@ struct ImportStats {
 struct PostRow {
     id: u64,
     md5: String,
+    file_ext: String,
     rating: String,
     description: String,
     sources: Vec<String>,
@@ -157,6 +161,7 @@ struct PostRow {
 struct Columns {
     id: usize,
     md5: usize,
+    file_ext: Option<usize>,
     rating: Option<usize>,
     tag_string: Option<usize>,
     source: Option<usize>,
@@ -187,6 +192,7 @@ fn parse_row(record: &csv::StringRecord, columns: &Columns) -> Option<PostRow> {
     Some(PostRow {
         id,
         md5,
+        file_ext: field(record, columns.file_ext).trim().to_string(),
         rating: field(record, columns.rating).trim().to_string(),
         description: field(record, columns.description).to_string(),
         sources,
@@ -315,6 +321,7 @@ fn import_posts(
     let columns = Columns {
         id: column_index(&headers, "id").ok_or("posts.csv has no `id` column")?,
         md5: column_index(&headers, "md5").ok_or("posts.csv has no `md5` column")?,
+        file_ext: column_index(&headers, "file_ext"),
         rating: column_index(&headers, "rating"),
         tag_string: column_index(&headers, "tag_string"),
         source: column_index(&headers, "source"),
@@ -423,18 +430,21 @@ fn process_batch(
 
     let mut tags_by_file: HashMap<u64, Vec<FileTagAction>> = HashMap::new();
     let mut parent_tags: Vec<PluginTag> = Vec::new();
-    let mut unmatched_ids: Vec<u64> = Vec::new();
+    // Posts whose file is not downloaded yet: queued as direct file-URL
+    // download jobs carrying their CSV metadata (see below).
+    let mut unmatched_rows: Vec<&PostRow> = Vec::new();
 
     for row in batch {
         let Some(file) = found.get(&("MD5".to_string(), row.md5.clone())) else {
-            // Not downloaded yet: queue a search job so the downloader can
-            // fetch it through the normal pipeline.
+            // Not downloaded yet: queue a direct file-URL download job so the
+            // downloader can fetch it (even if the post was since deleted).
             stats.unmatched += 1;
-            unmatched_ids.push(row.id);
+            unmatched_rows.push(row);
             continue;
         };
         let Some(file_id) = file.id else {
             stats.unmatched += 1;
+            unmatched_rows.push(row);
             continue;
         };
         stats.matched += 1;
@@ -454,23 +464,24 @@ fn process_batch(
         parent_tags.extend(parent_tags_for_row(row, site));
     }
 
-    // Queue searches for posts without a downloaded file, mirroring the
-    // live parser's parent/child job format exactly: `~id:` tag terms
-    // (up to `JOB_ID_CHUNK` per job) plus `+status:any` so deleted posts
-    // are visible, `recursion=false` so the spawned parse does not fan out
-    // into more parent/child/pool jobs, and the live parser's priority.
-    // The URL itself is built by `build_url`, the same helper the live
-    // parser uses.
-    for chunk in unmatched_ids.chunks(JOB_ID_CHUNK) {
-        let mut params: Vec<shared_types::ScraperParam> = chunk
-            .iter()
-            .map(|id| shared_types::ScraperParam::Normal(format!("~id:{id}")))
-            .collect();
-        params.push(shared_types::ScraperParam::Normal("+status:any".into()));
-
-        let Some(url) = super::build_url(&params, None, site) else {
+    // Queue a download job per post without a downloaded file. The job's
+    // param is the direct CDN file URL (built from the post's md5 + file
+    // extension, the same fallback the live parser uses), and the CSV
+    // metadata (file tags + parent/children relationships) rides in the job's
+    // `user_data` under the `INTSCRAPE_CSV_IMPORT` marker. When the file is
+    // fetched the live plugin re-emits it with that metadata attached, so the
+    // importer never has to download anything itself. Posts with no usable
+    // file extension cannot be addressed by URL and are skipped.
+    for row in unmatched_rows {
+        if row.file_ext.is_empty() {
+            continue;
+        }
+        let Some(url) = site.file_url(&row.md5, &row.file_ext) else {
             continue;
         };
+
+        let mut tags = row_tags(row, site, categories);
+        tags.extend(parent_tags_for_row(row, site));
 
         let job = shared_types::PluginJob {
             time: 0,
@@ -481,10 +492,7 @@ fn process_batch(
                 url,
                 ..Default::default()
             })],
-            user_data: std::collections::BTreeMap::from([(
-                "recursion".to_string(),
-                "false".to_string(),
-            )]),
+            user_data: shared_types::helpers::csv_import_user_data(&row.md5, &tags),
             recreation: None,
         };
         client::jobs_add_single(job)?;
@@ -527,6 +535,7 @@ mod tests {
         let row = PostRow {
             id: 42,
             md5: "0554113ffa2043d3477b86a171d9b087".into(),
+            file_ext: "png".into(),
             rating: "s".into(),
             description: "A description".into(),
             sources: vec![
@@ -560,6 +569,7 @@ mod tests {
         let row = PostRow {
             id: 42,
             md5: "0".repeat(32),
+            file_ext: "png".into(),
             rating: String::new(),
             description: String::new(),
             sources: Vec::new(),
@@ -585,6 +595,7 @@ mod tests {
         let orphan = PostRow {
             id: 1,
             md5: "0".repeat(32),
+            file_ext: "png".into(),
             rating: String::new(),
             description: String::new(),
             sources: Vec::new(),
@@ -599,6 +610,7 @@ mod tests {
         let row = PostRow {
             id: 1,
             md5: "0".repeat(32),
+            file_ext: "png".into(),
             rating: String::new(),
             description: String::new(),
             sources: Vec::new(),
@@ -649,10 +661,12 @@ mod tests {
             "source",
             "description",
             "parent_id",
+            "file_ext",
         ]);
         let columns = Columns {
             id: column_index(&headers, "id").unwrap(),
             md5: column_index(&headers, "md5").unwrap(),
+            file_ext: column_index(&headers, "file_ext"),
             rating: column_index(&headers, "rating"),
             tag_string: column_index(&headers, "tag_string"),
             source: column_index(&headers, "source"),
@@ -667,12 +681,14 @@ mod tests {
             "https://example.com/a\nhttps://example.com/b",
             "",
             "",
+            "png",
         ]);
 
         let row = parse_row(&record, &columns).expect("valid row");
         assert_eq!(row.id, 3);
         // md5s are lowercased so they match the stored FileHashes digests.
         assert_eq!(row.md5, "0554113ffa2043d3477b86a171d9b087");
+        assert_eq!(row.file_ext, "png");
         // Newline- and space-separated source lists both split into
         // individual source URLs.
         assert_eq!(row.sources.len(), 2);
@@ -684,12 +700,13 @@ mod tests {
             "https://example.com/a https://example.com/b",
             "",
             "",
+            "jpg",
         ]);
         assert_eq!(parse_row(&spaced, &columns).unwrap().sources.len(), 2);
         assert_eq!(row.parent_id, None);
 
         // A row without a usable md5 is invalid.
-        let bad = csv::StringRecord::from(vec!["4", "not-an-md5", "s", "", "", "", ""]);
+        let bad = csv::StringRecord::from(vec!["4", "not-an-md5", "s", "", "", "", "", ""]);
         assert!(parse_row(&bad, &columns).is_none());
     }
 }

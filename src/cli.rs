@@ -1,7 +1,7 @@
 extern crate clap;
 
 use crate::cli::cli_structs::Database;
-use crate::db::{SYSTEM_DATABASE_SLURP_SITE, turso::TursoDatabase};
+use crate::db::{SYSTEM_DATABASE_SLURP_SITE, TursoDatabase};
 use crate::helper_functions;
 use shared_types::DbJobRecreation;
 use std::{
@@ -670,6 +670,69 @@ mod tests {
                     "duplicate content must resolve to the same file"
                 );
             }
+        }
+    }
+
+    /// A `move` batch whose placement fails must not delete the source: the
+    /// file is recorded in the DB first, so a placement error leaves the source
+    /// intact (and the file recoverable on re-import).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn import_files_batch_move_preserves_source_when_placement_fails() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let db = TursoDatabase::new_with_exit(
+            &temp_dir.path().join("test.db"),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await;
+
+        // Point storage at a regular file so `create_dir_all` under it fails:
+        // recording succeeds, but placement cannot.
+        let blocker = temp_dir.path().join("not_a_dir");
+        std::fs::write(&blocker, b"x").unwrap();
+        assert!(
+            db.setting_set_sync(&shared_types::DbSettingsObj {
+                name: "SYSTEM_file_location".into(),
+                description: None,
+                num: None,
+                param: Some(blocker.to_string_lossy().into_owned()),
+            })
+            .await
+        );
+
+        let sources: Vec<_> = (0..2)
+            .map(|i| {
+                let path = temp_dir.path().join(format!("move_src_{i}.bin"));
+                std::fs::write(&path, format!("move me {i}").as_bytes()).unwrap();
+                path
+            })
+            .collect();
+
+        let (imported, failed) = db
+            .import_files_batch(&sources, shared_types::FileAction::Move)
+            .await;
+        assert_eq!(failed, 0, "recording must succeed even if placement fails");
+        assert_eq!(imported, 2, "both files must be recorded");
+
+        // Placement failed, so the sources must still be here.
+        for source in &sources {
+            assert!(
+                source.exists(),
+                "move must not delete {} when placement fails",
+                source.display()
+            );
+            // ...and the file must still be in the DB.
+            let tag = shared_types::Tag {
+                name: source.to_string_lossy().into_owned(),
+                namespace: shared_types::GenericNamespaceObj {
+                    name: "source_path".into(),
+                    description: None,
+                },
+            };
+            assert!(
+                db.ipc_get_tag_file(&tag).await.is_some(),
+                "recorded file must resolve via source_path for {}",
+                source.display()
+            );
         }
     }
 

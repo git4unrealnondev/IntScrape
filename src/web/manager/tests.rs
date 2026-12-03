@@ -75,7 +75,7 @@ async fn suspect_connection_bench() {
 
     let dir = tempfile::tempdir().unwrap();
     let should_exit = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let db = crate::db::turso::TursoDatabase::new_with_exit(
+    let db = crate::db::TursoDatabase::new_with_exit(
         &dir.path().join("bench.db"),
         should_exit.clone(),
     )
@@ -492,7 +492,7 @@ async fn dedup_fixture() -> DedupFixture {
 
     let temp = tempfile::tempdir().unwrap();
     let should_exit = Arc::new(AtomicBool::new(false));
-    let db = crate::db::turso::TursoDatabase::new_with_exit(
+    let db = crate::db::TursoDatabase::new_with_exit(
         &temp.path().join("test.db"),
         should_exit.clone(),
     )
@@ -574,12 +574,14 @@ async fn route(
     };
     let mut jobs = Vec::new();
     let mut download_issue = false;
+    let mut dead = false;
     fx.scraper
         .clone()
         .file_download_logic(
             file,
             &mut jobs,
             &mut download_issue,
+            &mut dead,
             &dedup,
             Arc::new(crate::web::manager::PrioritySemaphore::new(1)),
         )
@@ -759,7 +761,7 @@ async fn file_without_source_is_dropped_cleanly() {
 // test database.
 // ---------------------------------------------------------------------------
 
-use crate::db::turso::TursoDatabase as ManagerTestDb;
+use crate::db::TursoDatabase as ManagerTestDb;
 use std::sync::atomic::AtomicBool as TestAtomicBool;
 
 async fn page_test_db() -> (std::sync::Arc<ManagerTestDb>, tempfile::TempDir) {

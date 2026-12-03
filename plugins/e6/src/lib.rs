@@ -8,9 +8,11 @@ use shared_types::{
 };
 
 mod csv_import;
+mod namespace_fix;
 
 pub enum Site {
     E6,
+    E926,
     E6AI,
     Blep,
     FloofGens,
@@ -49,6 +51,7 @@ impl fmt::Display for Site {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let s = match self {
             Site::E6 => "E621",
+            Site::E926 => "E926",
             Site::E6AI => "E6AI",
             Site::Blep => "Blep",
             Site::FloofGens => "FloofGens",
@@ -61,9 +64,10 @@ impl Site {
     /// Resolves a job's `site` field to a site. Anything that is not
     /// explicitly `e621` or `blep` falls back to `E6AI`, matching the
     /// historical two-site default.
-    fn from_job_site(job_site: &str) -> Site {
+    pub(crate) fn from_job_site(job_site: &str) -> Site {
         match job_site.to_lowercase().as_str() {
-            "e6" | "e621" | "e621.com" => Site::E6,
+            "e6" | "e621" | "e621.com" | "e621.net" => Site::E6,
+            "e926" | "e926.com" | "e926.net" => Site::E926,
             "blep" | "blep.art" => Site::Blep,
             "floofgens" | "floofgens.net" => Site::FloofGens,
             _ => Site::E6AI,
@@ -76,31 +80,57 @@ impl Site {
     fn host(&self) -> &'static str {
         match self {
             Site::E6 => "e621.net",
+            Site::E926 => "e926.net",
             Site::E6AI => "e6ai.net",
             Site::Blep => "blep.art",
             Site::FloofGens => "floofgens.net",
         }
     }
 
-    /// Whether the site's API answers `posts.json` with the current e621
-    /// shape: a bare JSON array and, by default, a flat `tags` list with no
-    /// category. Those sites need `mode=extended` to get the category map
-    /// back. The legacy Danbooru-based sites already return categories by
-    /// default, so their URLs stay untouched.
+    /// Whether the site's API answers `posts.json` with a flat `tags` list
+    /// (no category) by default, and therefore needs `mode=extended` to get
+    /// the category map back. This is true for current e621 *and* the
+    /// Danbooru-based FloofGens, whose API returns the same flat array and
+    /// `files.meta` shape as e621. (Blep still returns categories by default,
+    /// so its URL stays untouched.)
     fn needs_extended_mode(&self) -> bool {
-        matches!(self, Site::E6)
+        matches!(self, Site::E6 | Site::E926 | Site::FloofGens)
     }
 
     /// CDN host the API's `file.url` points at, used for the
-    /// no-`file.url` fallback data URL. e621/e6ai serve
+    /// no-`file.url` fallback data URL. e621/e926 serve
     /// `static1.<site>.net`; blep serves `cdn.blep.art`.
     fn cdn_host(&self) -> &'static str {
         match self {
             Site::E6 => "static1.e621.net",
+            Site::E926 => "static1.e926.net",
             Site::E6AI => "static1.e6ai.net",
             Site::Blep => "cdn.blep.art",
             Site::FloofGens => "static1.floofgens.net",
         }
+    }
+
+    /// Direct CDN file URL for a post's md5 + extension, the same fallback
+    /// the live parser builds when the API omits `file.url`
+    /// (`https://{cdn_host}/data/{h[0..2]}/{h[2..4]}/{h}.{ext}`). Used by the
+    /// CSV importer to queue a download for posts whose file is not yet in
+    /// the library. Returns `None` for a malformed (non-md5) hash.
+    pub(crate) fn file_url(&self, md5: &str, extension: &str) -> Option<String> {
+        let hash = md5.trim().to_ascii_lowercase();
+        if hash.len() < 4
+            || !hash.is_ascii()
+            || !hash.chars().all(|character| character.is_ascii_hexdigit())
+        {
+            return None;
+        }
+        Some(format!(
+            "https://{}/data/{}/{}/{}.{}",
+            self.cdn_host(),
+            &hash[0..2],
+            &hash[2..4],
+            hash,
+            extension,
+        ))
     }
 }
 
@@ -121,7 +151,19 @@ fn get_plugin_info_impl() -> Vec<shared_types::Plugin> {
     // a repeat invocation (one per entry) is a no-op. The CSV dump import
     // itself is per-site: each site reads its own PLUGIN_<SITE>_CsvImport_*
     // settings, so E621, E6AI and Blep dumps can be enabled independently.
-    let csv_import_callbacks = vec![GlobalCallbacks::Start(StartupThreadType::Spawn)];
+    //
+    // The `namespace_fix` callback is the dynamic entry point for the
+    // `SYSTEM_NAMESPACE_FIX` job: the host calls it with `site` (empty =
+    // every site) and it re-homes tags mis-filed under `<Site>_General`.
+    let csv_import_callbacks = vec![
+        GlobalCallbacks::Start(StartupThreadType::Spawn),
+        GlobalCallbacks::Callback(shared_types::CallbackInfo {
+            func: "namespace_fix".to_string(),
+            vers: 0,
+            data_name: vec!["site".to_string()],
+            data: vec![shared_types::CallbackCustomData::String],
+        }),
+    ];
     vec![
         shared_types::Plugin {
             name: "E621".into(),
@@ -130,6 +172,16 @@ fn get_plugin_info_impl() -> Vec<shared_types::Plugin> {
                 PluginProperties::Sites(vec!["e6".into(), "E621".into(), "e621.com".into()]),
                 PluginProperties::JobNum(5),
                 PluginProperties::Login((LoginNeed::Optional, LoginType::Api("Put API key first then username. Can find more info here: https://e621.net/api_keys".into(), None) ))
+            ],
+            callbacks: csv_import_callbacks.clone(),
+        },
+        shared_types::Plugin {
+            name: "E926".into(),
+            properties: vec![
+                PluginProperties::Ratelimit(1, std::time::Duration::from_secs(1)),
+                PluginProperties::Sites(vec!["e926".into(), "E926".into(), "e926.com".into()]),
+                PluginProperties::JobNum(5),
+                PluginProperties::Login((LoginNeed::Optional, LoginType::Api("Put API key first then username. Can find more info here: https://e926.net/api_keys".into(), None) ))
             ],
             callbacks: csv_import_callbacks.clone(),
         },
@@ -411,6 +463,20 @@ pub fn parser_call_impl(
     {
         return shared_types::helpers::redownload_return(source_url, &scraperdata.job.user_data)
             .unwrap_or_else(|| vec![ScraperReturn::Nothing]);
+    }
+
+    // CSV-dump import download: the param is a direct file URL and the CSV
+    // metadata rides in `user_data`; re-emit the file with those tags.
+    if scraperdata
+        .job
+        .user_data
+        .contains_key(shared_types::helpers::CSV_IMPORT)
+    {
+        return shared_types::helpers::csv_import_return(
+            source_url,
+            &scraperdata.job.user_data,
+        )
+        .unwrap_or_else(|| vec![ScraperReturn::Nothing]);
     }
 
     let recursion = shared_types::helpers::is_recursion(&scraperdata.job.user_data);
@@ -1042,7 +1108,7 @@ mod tests {
         );
         assert_eq!(
             build_url(&params, Some(2), &Site::FloofGens).as_deref(),
-            Some("https://floofgens.net/posts.json?tags=anthro&page=2")
+            Some("https://floofgens.net/posts.json?tags=anthro&mode=extended&page=2")
         );
         assert_eq!(nsobjplg(&NsIdent::PostId, &Site::Blep).name, "Blep_Id");
         assert_eq!(
@@ -1207,7 +1273,10 @@ mod tests {
 
     #[test]
     fn parses_a_floofgens_post() {
-        // Shape of `https://floofgens.net/posts.json?tags=...` (Danbooru API).
+        // Shape of `https://floofgens.net/posts.json?...&mode=extended`
+        // (Danbooru API with the category map). Without `mode=extended`
+        // floofgens returns a flat `tags` array and every tag lands in the
+        // general namespace — see `build_url`/`needs_extended_mode`.
         let payload = r#"{"posts":[{
             "id":193990,
             "rating":"e",

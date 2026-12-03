@@ -112,7 +112,7 @@ fn file_like(matched: &str) -> Option<String> {
 /// Hosts other plugins own completely; this plugin would only fight them.
 fn owned_by_plugin(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
-    ["mega.nz", "mega.co.nz", "catbox.moe", "bsky.app"]
+    ["mega.nz", "mega.co.nz", "catbox.moe", "bsky.app", "dropbox.com", "dropboxusercontent.com"]
         .iter()
         .any(|needle| lower.contains(needle))
 }
@@ -397,6 +397,7 @@ mod tests {
         assert!(owned_by_plugin("https://mega.nz/file/AbC#key"));
         assert!(owned_by_plugin("https://bsky.app/profile/x"));
         assert!(!owned_by_plugin("https://files.example.com/a.jpg"));
+        assert!(owned_by_plugin("https://www.dropbox.com/scl/fo/x/y.mp4?rlkey=k&dl=1"));
     }
 
     #[test]

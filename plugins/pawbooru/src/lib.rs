@@ -11,6 +11,7 @@ use shared_types::{
 /// The single site this plugin handles.
 pub enum Site {
     PawBooru,
+    Paheal,
 }
 
 /// Tag namespace identifiers used by PawBooru (Shimmie2).
@@ -34,14 +35,28 @@ pub enum NsIdent {
 
 impl fmt::Display for Site {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "PawBooru")
+        match self {
+            Site::PawBooru => write!(f, "PawBooru"),
+            Site::Paheal => write!(f, "Paheal"),
+        }
     }
 }
 
 impl Site {
     /// Host for the web UI and HTML scraping.
     fn host(&self) -> &'static str {
-        "pawbooru.org"
+        match self {
+            Site::PawBooru => "pawbooru.org",
+            Site::Paheal => "rule34.paheal.net",
+        }
+    }
+
+    pub(crate) fn from_job_site(job_site: &str) -> Site {
+        match job_site.to_lowercase().as_str() {
+            "paheal" | "rule34.paheal.net" | "paheal.net" => Site::Paheal,
+            "pawbooru" | "pawbooru.org" => Site::PawBooru,
+            _ => Site::PawBooru,
+        }
     }
 
     /// Build a post-view page URL from the post ID.
@@ -118,7 +133,14 @@ fn get_plugin_info_impl() -> Vec<shared_types::Plugin> {
         name: "PawBooru".into(),
         properties: vec![
             PluginProperties::Ratelimit(1, Duration::from_secs(1)),
-            PluginProperties::Sites(vec!["pawbooru".into(), "pawbooru.org".into()]),
+            PluginProperties::Sites(vec![
+                "pawbooru".into(),
+                "pawbooru.org".into(),
+                "paheal".into(),
+                "Paheal".into(),
+                "rule34.paheal.net".into(),
+                "paheal.net".into(),
+            ]),
             PluginProperties::JobNum(10),
             PluginProperties::Modifier(TargetModifier {
                 target: ModifierTarget::Text,
@@ -160,7 +182,7 @@ fn url_dump_impl(
     scraperdata: &shared_types::ScraperDataReturn,
 ) -> Vec<shared_types::ScraperDataReturn> {
     let mut out = Vec::new();
-    let site = Site::PawBooru;
+    let site = Site::from_job_site(&scraperdata.job.site);
 
     let normal_params: Vec<String> = scraperdata
         .job
@@ -353,7 +375,7 @@ fn parser_call_impl(
     }
 
     let recursion = shared_types::helpers::is_recursion(&scraperdata.job.user_data);
-    let site = Site::PawBooru;
+    let site = Site::from_job_site(&scraperdata.job.site);
 
     let mut files = HashSet::new();
     let mut jobs = HashSet::new();

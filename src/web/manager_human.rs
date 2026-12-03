@@ -13,7 +13,7 @@ use std::io::Write;
 use tokio::sync::RwLock;
 
 use crate::{
-    db::turso::TursoDatabase,
+    db::TursoDatabase,
     plugins::PluginManager,
     web::{
         MAX_CONCURRENT_DOWNLOADS, MAX_CONCURRENT_JOBS, manager::semaphore_priority,

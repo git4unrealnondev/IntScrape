@@ -7,6 +7,7 @@ edition = "2024"
 redact = { git = "https://github.com/git4unrealnondev/redact", features = ["serde", "bitcode"] }
 serde = { workspace = true }
 bitcode = { workspace = true }
+hex = "0.4.3"
 strum_macros = {optional=true, workspace=true}
 strum = {optional=true, workspace=true}
 

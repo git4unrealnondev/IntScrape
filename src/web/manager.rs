@@ -10,7 +10,7 @@ use std::{
     mem::discriminant,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -68,6 +68,16 @@ const FLUSH_BATCH_SIZE: usize = 128;
 // right on the cliff.
 const ACCUMULATOR_DRAIN_SIZE: usize = 256;
 
+/// Setting key controlling whether a job whose listing URL returns 404 on
+/// every attempt (a paginated listing that has been walked to the end) is
+/// dropped from the database or kept to retry on the next boot.
+///
+/// Default (unset) is to KEEP the job: tags/files already committed stay put
+/// and nothing is silently discarded when the retries run out. Set this
+/// setting to a truthy value (`"1"`, `"true"`, ...) to restore the old
+/// behavior of dropping the job once a listing is confirmed exhausted.
+const DROP_ON_EXHAUSTED_LISTING_SETTING: &str = "SYSTEM_drop_on_exhausted_listing";
+
 /// Buffers a file's tag list into the per-page flush batch.
 ///
 /// This MUST merge (entry + append), never overwrite: the same physical file
@@ -96,6 +106,10 @@ struct PageState {
     files: Arc<tokio::sync::Mutex<HashMap<FileManager, Vec<FileTagAction>>>>,
     jobs: Arc<Mutex<Vec<ScraperDataReturn>>>,
     tags: Arc<Mutex<Vec<PluginTag>>>,
+    /// Files actually committed (returned `Some`) by this page.
+    committed_files: Arc<AtomicU64>,
+    /// Files skipped because their source URL is already in `dead_urls`.
+    dead_skips: Arc<AtomicU64>,
 }
 
 impl PageState {
@@ -104,6 +118,8 @@ impl PageState {
             files: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             jobs: Arc::new(Mutex::new(Vec::new())),
             tags: Arc::new(Mutex::new(Vec::new())),
+            committed_files: Arc::new(AtomicU64::new(0)),
+            dead_skips: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -294,7 +310,7 @@ pub(in crate::web) fn is_retryable_status(status: StatusCode) -> bool {
 }
 
 use crate::{
-    db::turso::TursoDatabase,
+    db::TursoDatabase,
     helper_functions::{self, get_sys_time_in_secs, memory_manage},
     plugins::PluginManager,
     web::{
@@ -621,16 +637,27 @@ impl Scraper {
             .config
             .user_data
             .contains_key("INTSCRAPE_REDOWNLOAD");
+        // CSV-dump import jobs and redownload jobs both carry a direct file
+        // URL in `param`, so both skip url_dump expansion and the text
+        // download of that URL. They differ only in dedup (below): redownload
+        // bypasses hash/source dedup, CSV import keeps it so an already
+        // present file just gets its tags attached.
+        let has_direct_file_url = is_redownload
+            || self
+                .job
+                .config
+                .user_data
+                .contains_key(shared_types::helpers::CSV_IMPORT);
 
         let default_scraper_data = ScraperDataReturn {
             job,
             skip_conditions: vec![],
         };
 
-        let scraper_data_return = if is_redownload {
-            // Recovery jobs already contain the file URL. Let the plugin's
-            // parser decide how to handle it without running url_dump or
-            // downloading the URL as a text page first.
+        let scraper_data_return = if has_direct_file_url {
+            // Recovery/import jobs already contain the file URL. Let the
+            // plugin's parser decide how to handle it without running
+            // url_dump or downloading the URL as a text page first.
             Arc::new(vec![default_scraper_data])
         } else {
             match tokio::task::spawn_blocking(move || {
@@ -655,6 +682,27 @@ impl Scraper {
         };
 
         let should_remove_job = Arc::new(AtomicBool::new(true));
+
+        // Whether an exhausted listing (404 on every attempt) drops the job.
+        // Default is keep: only a truthy setting restores the old drop.
+        let drop_on_exhausted_listing = self
+            .download_manager
+            .db
+            .setting_get_sync(DROP_ON_EXHAUSTED_LISTING_SETTING)
+            .await
+            .map(|setting| {
+                setting
+                    .param
+                    .map(|value| {
+                        matches!(
+                            value.to_lowercase().as_str(),
+                            "1" | "true" | "yes" | "on"
+                        )
+                    })
+                    .unwrap_or(false)
+                    || setting.num.is_some_and(|num| num != 0)
+            })
+            .unwrap_or(false);
 
         // Sets the max number of concurrent downloads
         let mut max_concurrent_downloads = MAX_CONCURRENT_DOWNLOADS;
@@ -722,7 +770,7 @@ impl Scraper {
                     break 'scraperloop;
                 }
 
-                let text_result = if is_redownload {
+                let text_result = if has_direct_file_url {
                     scrap_data.job.param.iter().find_map(|param| match param {
                         ScraperParam::Url(url) => {
                             Some(TextDownload::Success(String::new(), url.url.clone()))
@@ -784,15 +832,29 @@ impl Scraper {
                     TextDownload::Skipped => continue,
                     TextDownload::Success(text, source_url) => (text, source_url),
                     TextDownload::NotFound => {
-                        log::warn!(
-                            "Worker: {} JobId: {} -- STOPPING JOB because the url {param_url} returned 404 on all {} attempts.",
-                            plugin_name,
-                            job_id,
-                            MAX_URL_RETRY,
-                        );
-                        // A 404 means the listing is exhausted, not that anything
-                        // is broken, so the job is done and should not be retried.
-                        should_remove_job.store(true, std::sync::atomic::Ordering::Relaxed);
+                        // A 404 on every attempt means a paginated listing has
+                        // been walked to its end. By default we KEEP the job so
+                        // nothing already committed is silently dropped when the
+                        // retries run out; it simply re-walks next boot. Setting
+                        // SYSTEM_drop_on_exhausted_listing to a truthy value
+                        // restores the old behavior of dropping the job here.
+                        if drop_on_exhausted_listing {
+                            log::warn!(
+                                "Worker: {} JobId: {} -- STOPPING JOB because the url {param_url} returned 404 on all {} attempts.",
+                                plugin_name,
+                                job_id,
+                                MAX_URL_RETRY,
+                            );
+                            should_remove_job.store(true, std::sync::atomic::Ordering::Relaxed);
+                        } else {
+                            log::info!(
+                                "Worker: {} JobId: {} -- url {param_url} returned 404 on all {} attempts (listing exhausted); keeping job to retry next boot.",
+                                plugin_name,
+                                job_id,
+                                MAX_URL_RETRY,
+                            );
+                            should_remove_job.store(false, std::sync::atomic::Ordering::Relaxed);
+                        }
                         break 'scraperloop;
                     }
                     TextDownload::Failed => {
@@ -971,18 +1033,28 @@ impl Scraper {
                                         hash_files: &existing_hash_files,
                                         skip_files: &existing_skip_files,
                                     };
+                                    let mut dead = false;
                                     let file_result = scraper
                                          .file_download_logic(
                                              &mut file,
                                              &mut jobs,
                                              &mut download_issue,
+                                             &mut dead,
                                              &dedup,
                                              semaphore_clone,
                                          )
                                         .await.map_err(|err| err.to_string());
+                                    if dead {
+                                        state_clone
+                                            .dead_skips
+                                            .fetch_add(1, Ordering::SeqCst);
+                                    }
                                     match file_result
                                     {
                                         Ok(Some(filereturn)) => {
+                                            state_clone
+                                                .committed_files
+                                                .fetch_add(1, Ordering::SeqCst);
                                             // Adds jobs from the on_download callback
                                             state_clone.jobs.lock().await.extend(jobs);
 
@@ -1101,6 +1173,31 @@ impl Scraper {
                             break 'scraperloop;
                         }
                     }
+                }
+            }
+
+            // A page that produced no files but only hit dead URLs is itself a
+            // dead end: every file it referenced is already known-dead. Mark
+            // the page's own URL(s) dead so the job is not recursively re-added
+            // (the e6 parser re-emits a per-post job for any post with no file,
+            // and a dead-only post never gets one, so without this the same post
+            // is re-queued forever).
+            let committed_files = state.committed_files.load(Ordering::SeqCst);
+            let dead_skips = state.dead_skips.load(Ordering::SeqCst);
+            if committed_files == 0 && dead_skips > 0 {
+                let mut urls = Vec::new();
+                for param in &self.job.config.param {
+                    match param {
+                        ScraperParam::Url(u) => urls.push(u.url.clone()),
+                        ScraperParam::UrlPost(u) => urls.push(u.url.clone()),
+                        _ => {}
+                    }
+                }
+                for url in urls {
+                    self.download_manager
+                        .db
+                        .dead_url_add_async(url)
+                        .await;
                 }
             }
 
@@ -1697,6 +1794,7 @@ impl Scraper {
         file: &mut FileObject,
         jobs: &mut Vec<ScraperDataReturn>,
         download_issue: &mut bool,
+        dead: &mut bool,
         dedup: &PageDedup<'_>,
         download_semaphore: Arc<PrioritySemaphore>,
     ) -> Result<Option<FileReturn>, Box<dyn Error>> {
@@ -1777,6 +1875,7 @@ impl Scraper {
                     "Scraper: {} JobId: {} Skipping dead URL: {}",
                     self.plugin.name, self.job.id, file_url
                 );
+                *dead = true;
                 return Ok(None);
             }
 

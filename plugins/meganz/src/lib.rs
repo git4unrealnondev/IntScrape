@@ -33,7 +33,7 @@ const NS_PARENT: &str = "MEGA_parent_handle";
 const NS_SOURCE_URL: &str = "MEGA_source_url";
 const NS_SNAPSHOT: &str = "MEGA_system_timestamp";
 const STARTUP_SETTING: &str = "PLUGIN_MegaNZ_ShouldCheckTags";
-const MEGA_URL_REGEX: &str = r#"(?i)\bhttps?://(?:www\.)?(?:mega\.nz|mega\.co\.nz)/(?:file|folder)/[A-Za-z0-9_-]+(?:#[A-Za-z0-9_-]+)?|https?://(?:www\.)?(?:mega\.nz|mega\.co\.nz)/#![A-Za-z0-9_-]+![A-Za-z0-9_-]+"#;
+const MEGA_URL_REGEX: &str = r#"(?i)\bhttps?://(?:www\.)?(?:mega\.nz|mega\.co\.nz)/(?:file|folder)/[A-Za-z0-9_-]{8}#[A-Za-z0-9_-]{43}(?:/[^\s?#<>\"']*)?|\bhttps?://(?:www\.)?(?:mega\.nz|mega\.co\.nz)/#P![A-Za-z0-9_-]{20,}"#;
 const DOWNLOAD_CONCURRENCY: usize = 2;
 const MEGA_NAMESPACES: &[&str] = &[
     NS_HANDLE,
@@ -159,10 +159,43 @@ fn metadata_tags(
     )
 }
 
+fn normalize_mega_url(raw: &str) -> Option<String> {
+    let re = Regex::new(MEGA_URL_REGEX).ok()?;
+    let matched = re.find(raw)?.as_str();
+    let (base, _) = matched.split_once('#').unwrap_or((matched, ""));
+    let lower = base.to_ascii_lowercase();
+    let path = if let Some(idx) = lower.find("mega.nz/") {
+        &base[idx + "mega.nz/".len()..]
+    } else if let Some(idx) = lower.find("mega.co.nz/") {
+        &base[idx + "mega.co.nz/".len()..]
+    } else {
+        return None;
+    };
+    if !lower.contains("/file/") && !lower.contains("/folder/") {
+        return None;
+    }
+    if let Some((_, frag)) = matched.split_once('#') {
+        let key = frag.split('/').next().unwrap_or(frag);
+        Some(format!("https://mega.nz/{path}#{key}"))
+    } else {
+        Some(format!("https://mega.nz/{path}"))
+    }
+}
+
 fn public_url(params: &[ScraperParam]) -> Option<String> {
     params.iter().find_map(|param| match param {
-        ScraperParam::Url(url) if url.url.contains("mega.nz/") => Some(url.url.clone()),
-        ScraperParam::Normal(value) if value.contains("mega.nz/") => Some(value.clone()),
+        ScraperParam::Url(url)
+            if url.url.to_ascii_lowercase().contains("mega.nz/")
+                || url.url.to_ascii_lowercase().contains("mega.co.nz/") =>
+        {
+            normalize_mega_url(&url.url)
+        }
+        ScraperParam::Normal(value)
+            if value.to_ascii_lowercase().contains("mega.nz/")
+                || value.to_ascii_lowercase().contains("mega.co.nz/") =>
+        {
+            normalize_mega_url(value)
+        }
         _ => None,
     })
 }
@@ -424,17 +457,10 @@ fn on_regex_impl(
 
     // Never create a MEGA source tag from the full source tag. The callback
     // input must be the URL fragment matched by MEGA_URL_REGEX.
-    if !(matched.starts_with("http://mega.nz/")
-        || matched.starts_with("https://mega.nz/")
-        || matched.starts_with("http://www.mega.nz/")
-        || matched.starts_with("https://www.mega.nz/")
-        || matched.starts_with("http://mega.co.nz/")
-        || matched.starts_with("https://mega.co.nz/")
-        || matched.starts_with("http://www.mega.co.nz/")
-        || matched.starts_with("https://www.mega.co.nz/"))
-    {
+    let Some(normalized_url) = normalize_mega_url(matched) else {
         return CallbackReturn::default();
-    }
+    };
+    let matched = normalized_url.as_str();
 
     if let Err(error) = add_source_job(matched) {
         let _ = client::log_silent(format!("MEGA: failed to queue tag source job: {error}"));
@@ -874,7 +900,32 @@ fn is_transport_error(error: &(dyn Error + 'static)) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_socks;
+    use super::{is_socks, normalize_mega_url};
+
+    #[test]
+    fn test_normalize_mega_url() {
+        let file_id = "AbCdEfGh";
+        let file_key = "1234567890abcdefghijklmnopqrstuvwxyzABCDEFG";
+        assert_eq!(file_key.len(), 43);
+        assert_eq!(
+            normalize_mega_url(&format!("https://mega.nz/file/{file_id}#{file_key}")),
+            Some(format!("https://mega.nz/file/{file_id}#{file_key}"))
+        );
+        assert_eq!(
+            normalize_mega_url(&format!(
+                "http://www.mega.co.nz/folder/{file_id}#{file_key}/myfile.zip"
+            )),
+            Some(format!("https://mega.nz/folder/{file_id}#{file_key}"))
+        );
+        assert_eq!(
+            normalize_mega_url(&format!(
+                "check out https://mega.nz/file/{file_id}#{file_key}, cool!"
+            )),
+            Some(format!("https://mega.nz/file/{file_id}#{file_key}"))
+        );
+        // Partial / missing key is rejected
+        assert_eq!(normalize_mega_url("https://mega.nz/file/AbCdEfGh"), None);
+    }
 
     #[test]
     fn socks_schemes_are_skipped() {

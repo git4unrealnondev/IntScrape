@@ -18,7 +18,7 @@ use shared_types::{
     ScraperDataReturn, StartupThreadType, Tag,
 };
 
-use crate::db::turso::TursoDatabase;
+use crate::db::TursoDatabase;
 
 pub struct PluginManager {
     storage: RwLock<HashMap<String, shared_types::Plugin>>,
@@ -102,7 +102,8 @@ impl PluginManager {
     }
 
     /// Resolves a plugin by name or any of its site aliases (case-insensitive),
-    /// so users can refer to it as e.g. `furaffinity`, `FurAffinity` or `fa`.
+    /// so users can refer to it as e.g. `furaffinity`, `FurAffinity`, `fa`, or
+    /// any subdomain like `zoo.booru.org` -> `booru.org`.
     pub fn plugin_for_site(&self, site: &str) -> Option<Plugin> {
         let needle = site.to_ascii_lowercase();
         if let Some(plugin) = self
@@ -116,7 +117,11 @@ impl PluginManager {
         let sites = self.storage_site.read();
         let plugin_name = sites
             .iter()
-            .find(|(alias, _)| alias.to_ascii_lowercase() == needle)
+            .filter(|(alias, _)| {
+                let alias = alias.to_ascii_lowercase();
+                needle == alias || needle.ends_with(&format!(".{alias}"))
+            })
+            .max_by_key(|(alias, _)| alias.len())
             .map(|(_, name)| name.clone());
         plugin_name.and_then(|name| self.storage.read().get(&name).cloned())
     }
@@ -287,8 +292,21 @@ impl PluginManager {
         let mut out: HashMap<Plugin, Vec<DbJobsObj>> = HashMap::new();
 
         for job in jobs {
-            if let Some(job_name_mapping) = self.storage_site.read().get(&job.config.site)
-                && let Some(plugin) = self.storage.read().get(job_name_mapping)
+            let job_site_lower = job.config.site.to_ascii_lowercase();
+            let plugin_name = {
+                let sites = self.storage_site.read();
+                sites
+                    .iter()
+                    .filter(|(alias, _)| {
+                        let alias = alias.to_ascii_lowercase();
+                        job_site_lower == alias
+                            || job_site_lower.ends_with(&format!(".{alias}"))
+                    })
+                    .max_by_key(|(alias, _)| alias.len())
+                    .map(|(_, name)| name.clone())
+            };
+            if let Some(plugin_name) = plugin_name
+                && let Some(plugin) = self.storage.read().get(&plugin_name)
             {
                 match out.get_mut(plugin) {
                     Some(local_list) => {

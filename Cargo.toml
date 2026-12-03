@@ -51,7 +51,9 @@ image = { version = "0.25.10", default-features = false, features = ["rayon", "j
 # gates. Higher job priority is granted first, equal priority is FIFO.
 # Runtime-agnostic, so it works on tokio without pinning a runtime.
 priority-semaphore = "0.2.0"
-turso = { version = "=0.8.2", default-features = false, features = ["fts"] }
+# turso = { version = "=0.8.4", default-features = false, features = ["fts"] }
+# TEMP (local perf work): build against the local turso checkout to profile the engine.
+turso = { version = "0.8.4", default-features = false, features = ["fts"] }
 smol_str = "0.3.6"
 
 [workspace.dependencies]

@@ -96,7 +96,89 @@ impl Thumbnail {
 enum Format {
     Image,
     Video,
+    AnimatedWebp,
     Other,
+}
+
+/// Returns true for an animated WebP (RIFF/WEBP with a `VP8X` chunk whose
+/// animation flag is set). The `webp` crate can only decode still images, so
+/// these need the animated decoder instead.
+fn is_animated_webp(bytes: &[u8]) -> bool {
+    const ANIMATION_FLAG: u8 = 0x02;
+    bytes.len() >= 21
+        && &bytes[0..4] == b"RIFF"
+        && &bytes[8..12] == b"WEBP"
+        && &bytes[12..16] == b"VP8X"
+        && bytes[20] & ANIMATION_FLAG != 0
+}
+
+/// Builds the animated-webp encoder used for both video and animated image
+/// thumbnails.
+fn animation_encoder(width: u32, height: u32) -> webp_animation::Encoder {
+    use webp_animation::Encoder;
+    use webp_animation::EncoderOptions;
+
+    let webpconfig = EncodingConfig {
+        encoding_type: webp_animation::EncodingType::Lossy(webp_animation::LossyEncodingConfig {
+            alpha_quality: 50,
+            alpha_filtering: 2,
+            sns_strength: 70,
+            filter_strength: 100,
+            preprocessing: true,
+            filter_type: 1,
+            // libwebp's default, and previously 10 here. Do not
+            // raise this without reading this first.
+            //
+            // `pass` is NOT a quality or effort knob. It is how many
+            // rate-distortion refinement passes libwebp runs while
+            // searching for a quantiser step `q` that hits a size or
+            // PSNR *target*. It only does anything alongside
+            // `target_size` or `target_psnr`.
+            //
+            // Both are left at 0 here, so `webp_enc.c` sets
+            // `do_search_ = 0`, and `ComputeNextQ` -- the only code
+            // that advances `q` -- sits behind `if (do_search)` in
+            // both pass loops (frame_enc.c). So the loops cannot
+            // converge and never set `is_last_pass`: they just run
+            // the full macroblock decimate/tokenise/quantise walk
+            // `pass` times over identical pixels at an identical
+            // `q`. At pass=10, nine of those passes were pure waste,
+            // and pass alone dominated the cost.
+            //
+            // Measured: one 250x250 frame took 533 ms at pass=10 vs
+            // 123 ms at pass=1 (4.3x). Over the 50 frames of an
+            // animated thumbnail that is ~24 s vs ~3 s, and the
+            // encode was 94.6% of the whole video-thumbnail cost.
+            // `webp_knob_bench` also shows threading, sns_strength,
+            // filter_strength and preprocessing are each within 3%
+            // here, i.e. noise. Output size is unaffected in
+            // practice (the animation came out 0.12% *smaller*).
+            //
+            // If you ever want a hard byte target, set
+            // `target_size` and *then* a higher pass is meaningful.
+            pass: 1,
+            ..Default::default()
+        }),
+        quality: 50.0,
+        // Note: `webp_animation`'s `apply_to` never copies `method` onto
+        // the libwebp config, so this has no effect -- pass=4 (the
+        // `WebPConfigInit` default) is what actually runs. Measured
+        // identical output bytes at method 4 and method 6 in
+        // `webp_knob_bench`. Left as-is to keep this change to the one
+        // setting that does anything.
+        method: 6,
+    };
+
+    Encoder::new_with_options(
+        (width, height),
+        EncoderOptions {
+            kmin: 3,
+            kmax: 5,
+            encoding_config: Some(webpconfig),
+            ..Default::default()
+        },
+    )
+    .unwrap()
 }
 
 pub fn create_thumbnails_dynamic<R: BufRead + Seek>(
@@ -143,6 +225,13 @@ fn create_thumbnails_dynamic_in<R: BufRead + Seek>(
         | FileFormat::Mpeg4Part14Audio
         | FileFormat::Mpeg4Part14Subtitles => {
             format = Format::Video;
+        }
+
+        // `file-format` reports every WebP as `Kind::Image`, but the still-image
+        // decoder (`webp` crate) returns `None` for animated WebP. Decode those
+        // with libwebp's animation decoder instead.
+        FileFormat::Webp if is_animated_webp(temp2) => {
+            format = Format::AnimatedWebp;
         }
 
         _ => {}
@@ -208,70 +297,7 @@ fn create_thumbnails_dynamic_in<R: BufRead + Seek>(
             {
                 frames.push(frame.data());
             }
-            let webpconfig = EncodingConfig {
-                encoding_type: webp_animation::EncodingType::Lossy(
-                    webp_animation::LossyEncodingConfig {
-                        alpha_quality: 50,
-                        alpha_filtering: 2,
-                        sns_strength: 70,
-                        filter_strength: 100,
-                        preprocessing: true,
-                        filter_type: 1,
-                        // libwebp's default, and previously 10 here. Do not
-                        // raise this without reading this first.
-                        //
-                        // `pass` is NOT a quality or effort knob. It is how many
-                        // rate-distortion refinement passes libwebp runs while
-                        // searching for a quantiser step `q` that hits a size or
-                        // PSNR *target*. It only does anything alongside
-                        // `target_size` or `target_psnr`.
-                        //
-                        // Both are left at 0 here, so `webp_enc.c` sets
-                        // `do_search_ = 0`, and `ComputeNextQ` -- the only code
-                        // that advances `q` -- sits behind `if (do_search)` in
-                        // both pass loops (frame_enc.c). So the loops cannot
-                        // converge and never set `is_last_pass`: they just run
-                        // the full macroblock decimate/tokenise/quantise walk
-                        // `pass` times over identical pixels at an identical
-                        // `q`. At pass=10, nine of those passes were pure waste,
-                        // and pass alone dominated the cost.
-                        //
-                        // Measured: one 250x250 frame took 533 ms at pass=10 vs
-                        // 123 ms at pass=1 (4.3x). Over the 50 frames of an
-                        // animated thumbnail that is ~24 s vs ~3 s, and the
-                        // encode was 94.6% of the whole video-thumbnail cost.
-                        // `webp_knob_bench` also shows threading, sns_strength,
-                        // filter_strength and preprocessing are each within 3%
-                        // here, i.e. noise. Output size is unaffected in
-                        // practice (the animation came out 0.12% *smaller*).
-                        //
-                        // If you ever want a hard byte target, set
-                        // `target_size` and *then* a higher pass is meaningful.
-                        pass: 1,
-                        ..Default::default()
-                    },
-                ),
-                quality: 50.0,
-                // Note: `webp_animation`'s `apply_to` never copies `method` onto
-                // the libwebp config, so this has no effect -- pass=4 (the
-                // `WebPConfigInit` default) is what actually runs. Measured
-                // identical output bytes at method 4 and method 6 in
-                // `webp_knob_bench`. Left as-is to keep this change to the one
-                // setting that does anything.
-                method: 6,
-            };
-            use webp_animation::Encoder;
-            use webp_animation::EncoderOptions;
-            let mut encoder = Encoder::new_with_options(
-                (width, height),
-                EncoderOptions {
-                    kmin: 3,
-                    kmax: 5,
-                    encoding_config: Some(webpconfig),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
+            let mut encoder = animation_encoder(width, height);
 
             if !frames.is_empty() {
                 let mut last_cnt = 0;
@@ -283,6 +309,49 @@ fn create_thumbnails_dynamic_in<R: BufRead + Seek>(
                 }
                 return Ok(encoder
                     .finalize((last_cnt * frate).try_into().unwrap())
+                    .unwrap()
+                    .to_vec());
+            }
+        }
+
+        Format::AnimatedWebp => {
+            let total_frames = 50;
+
+            let mut buffer = Vec::new();
+            reader.read_to_end(&mut buffer)?;
+            let decoder = webp_animation::Decoder::new(&buffer).map_err(|error| {
+                ThumbError::IO(io::Error::other(format!(
+                    "Failed to decode animated webp: {error:?}"
+                )))
+            })?;
+
+            frames = Vec::with_capacity(total_frames);
+
+            for frame in decoder.into_iter().take(total_frames) {
+                let (frame_width, frame_height) = frame.dimensions();
+                let Some(image) =
+                    image::RgbaImage::from_raw(frame_width, frame_height, frame.data().to_vec())
+                else {
+                    continue;
+                };
+                let resized = image::imageops::resize(
+                    &image,
+                    width,
+                    height,
+                    image::imageops::FilterType::Lanczos3,
+                );
+                frames.push(resized.into_raw());
+            }
+
+            if !frames.is_empty() {
+                let mut encoder = animation_encoder(width, height);
+                for (cnt, frame) in frames.iter().enumerate() {
+                    encoder
+                        .add_frame(frame, (cnt * frate).try_into().unwrap())
+                        .unwrap();
+                }
+                return Ok(encoder
+                    .finalize((frames.len() * frate).try_into().unwrap())
                     .unwrap()
                     .to_vec());
             }

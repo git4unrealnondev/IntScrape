@@ -1,0 +1,12 @@
+[package]
+name = "image-dedup"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+shared_types = { workspace = true }
+client = { workspace = true }
+base64 = "0.22"
