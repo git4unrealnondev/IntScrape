@@ -473,3 +473,69 @@ async fn storage_check_filename_mode_trusts_names_only() {
     );
     assert!(!named.exists());
 }
+
+/// A saved scan cursor makes the next run skip the already-completed top-level
+/// folders (without descending into them) and pick up at the first unfinished
+/// folder (the "finished folder 54, resume at 55" case), then clears the
+/// cursor once the whole walk completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn storage_check_resumes_from_saved_folder_cursor() {
+    let (db, temp_dir) = new_test_db().await;
+    let root = temp_dir.path().join("storage");
+    std::fs::create_dir_all(&root).unwrap();
+    register_storage(&db, &root).await;
+
+    // Five top-level folders, each holding one unknown file. Sorted order is
+    // folder_00 .. folder_04.
+    for i in 0..5 {
+        let dir = root.join(format!("folder_{i:02}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("data.bin"), format!("payload-{i}").as_bytes()).unwrap();
+    }
+
+    // Pretend a previous run fully scanned the first two folders.
+    db.setting_set_sync(&shared_types::DbSettingsObj {
+        name: "SYSTEM_scan_progress_0".into(),
+        description: None,
+        num: None,
+        param: Some("2".into()),
+    })
+    .await;
+
+    let summary = db
+        .storage_check_files(0, true)
+        .await
+        .expect("storage check should succeed");
+
+    // Only the unprocessed folders (02..04) were walked and dumped; the
+    // skipped folders are left completely untouched (and their files are not
+    // counted as checked this run).
+    assert_eq!(summary.checked, 3, "{summary:?}");
+    assert_eq!(summary.dumpstered, 3, "{summary:?}");
+
+    for i in 0..2 {
+        let dir = root.join(format!("folder_{i:02}"));
+        assert!(dir.join("data.bin").exists(), "folder {i} must be skipped");
+    }
+    for i in 2..5 {
+        let dir = root.join(format!("folder_{i:02}"));
+        assert!(!dir.join("data.bin").exists(), "folder {i} must be dumped");
+    }
+
+    let dumpster = temp_dir.path().join("dumpster");
+    assert_eq!(
+        std::fs::read(dumpster.join("folder_02").join("data.bin")).unwrap(),
+        b"payload-2"
+    );
+    assert_eq!(
+        std::fs::read(dumpster.join("folder_04").join("data.bin")).unwrap(),
+        b"payload-4"
+    );
+    assert!(!dumpster.join("folder_00").exists());
+
+    // A completed walk clears the cursor so the next run starts fresh.
+    assert!(
+        db.setting_get_sync("SYSTEM_scan_progress_0").await.is_none(),
+        "completed scan must clear the saved cursor"
+    );
+}

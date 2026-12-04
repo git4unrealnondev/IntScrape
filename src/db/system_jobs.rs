@@ -466,11 +466,17 @@ impl TursoDatabase {
         roots.sort_unstable();
         let storage_map: HashMap<u64, String> = roots.iter().cloned().collect();
 
-        // Resumable cursor over the whole walk. The number of files already
-        // processed is persisted per job, so an interrupted run skips the
-        // prefix instead of re-walking it. `checked` is the running item count.
+        // Resumable cursor over the whole walk. The cursor counts *completed
+        // top-level folders* (the immediate subdirectories of a storage root),
+        // not files: an interrupted run resumes at the first folder it has not
+        // finished and never descends into the folders already done. A
+        // near-complete run therefore jumps straight to the remaining folders
+        // instead of re-walking the whole tree. Loose files at a root are few
+        // and are always rechecked. `summary.checked` still counts files, for
+        // reporting.
         let mut progress = ScanProgress::load(self, job_id, 100).await;
-        let resume_at = progress.cursor();
+        let resume_folders = progress.cursor();
+        let mut folder_index: u64 = 0;
 
         let mut summary = StorageCheckSummary::default();
         let mut completed = true;
@@ -480,36 +486,45 @@ impl TursoDatabase {
                 break;
             }
             let root_path = Path::new(root);
-            // Skip the dumpster subtree when it happens to live inside the
-            // root being walked, or already-dumped files would be re-dumped.
-            let mut paths: Vec<PathBuf> = WalkDir::new(root_path)
-                .into_iter()
-                .filter_map(|entry| entry.ok())
-                .filter(|entry| entry.file_type().is_file())
-                .map(|entry| entry.path().to_path_buf())
-                .filter(|path| !path.starts_with(&dumpster_root))
-                .collect();
-            paths.sort();
 
-            for chunk in paths.chunks(STORAGE_CHECK_BATCH) {
+            // Split the immediate children of this root into loose files (always
+            // processed) and top-level folders (the resume unit), each in name
+            // order. Reading a single directory level keeps memory tiny no
+            // matter how large or deep the tree is. Walk errors are tallied.
+            let mut walk_errors = 0usize;
+            let mut loose: Vec<PathBuf> = Vec::new();
+            let mut dirs: Vec<PathBuf> = Vec::new();
+            for entry in WalkDir::new(root_path)
+                .max_depth(1)
+                .sort_by_file_name()
+                .into_iter()
+                .filter_map(|entry| match entry {
+                    Ok(entry) => Some(entry),
+                    Err(_) => {
+                        walk_errors += 1;
+                        None
+                    }
+                })
+            {
+                let path = entry.path();
+                // Skip the root itself and the dumpster subtree (when it happens
+                // to live inside the root), so dumped files are not re-dumped.
+                if path == root_path || path.starts_with(&dumpster_root) {
+                    continue;
+                }
+                if entry.file_type().is_dir() {
+                    dirs.push(path.to_path_buf());
+                } else if entry.file_type().is_file() {
+                    loose.push(path.to_path_buf());
+                }
+            }
+
+            // Loose files: rechecked every run (normally there are none).
+            for chunk in loose.chunks(STORAGE_CHECK_BATCH) {
                 if self.should_exit() {
                     completed = false;
                     break 'roots;
                 }
-                // Skip the already-processed prefix when resuming. A chunk may
-                // straddle the cursor, so slice it rather than dropping it whole.
-                let chunk = if (summary.checked as u64) < resume_at {
-                    let skip = (resume_at - summary.checked as u64) as usize;
-                    if skip >= chunk.len() {
-                        summary.checked += chunk.len();
-                        continue;
-                    }
-                    summary.checked += skip;
-                    &chunk[skip..]
-                } else {
-                    chunk
-                };
-                let base = summary.checked as u64;
                 self.storage_check_chunk(
                     &conn,
                     &storage_map,
@@ -520,17 +535,85 @@ impl TursoDatabase {
                     &mut summary,
                 )
                 .await?;
-                summary.checked = (base + chunk.len() as u64) as usize;
-                // Step once per file so the progress line lands every
-                // `log_every` files (stepping once per chunk could only ever
-                // report at chunk granularity).
-                for offset in 1..=chunk.len() as u64 {
-                    progress.step(base + offset, "Storage check");
+                summary.checked += chunk.len();
+            }
+
+            // Top-level folders in name order. Folders before the cursor were
+            // completed by a previous run: skip them without descending. Stop at
+            // the first folder this run cannot finish.
+            for dir in &dirs {
+                if folder_index < resume_folders {
+                    folder_index += 1;
+                    continue;
                 }
-                // Save progress in place at each section boundary so an
-                // interrupted run resumes here instead of re-walking.
+                if self.should_exit() {
+                    completed = false;
+                    break 'roots;
+                }
+
+                // Stream this folder's files in bounded-memory batches.
+                let mut chunk: Vec<PathBuf> = Vec::with_capacity(STORAGE_CHECK_BATCH);
+                let walker = WalkDir::new(dir)
+                    .sort_by_file_name()
+                    .into_iter()
+                    .filter_map(|entry| match entry {
+                        Ok(entry) => Some(entry),
+                        Err(_) => {
+                            walk_errors += 1;
+                            None
+                        }
+                    })
+                    .filter(|entry| entry.file_type().is_file())
+                    .map(|entry| entry.path().to_path_buf())
+                    .filter(|path| !path.starts_with(&dumpster_root));
+                for path in walker {
+                    if self.should_exit() {
+                        completed = false;
+                        break 'roots;
+                    }
+                    chunk.push(path);
+                    if chunk.len() < STORAGE_CHECK_BATCH {
+                        continue;
+                    }
+                    self.storage_check_chunk(
+                        &conn,
+                        &storage_map,
+                        root_path,
+                        &chunk,
+                        filename_only,
+                        &dumpster_root,
+                        &mut summary,
+                    )
+                    .await?;
+                    summary.checked += chunk.len();
+                    chunk.clear();
+                }
+                if !completed {
+                    // Exited mid-folder: leave the cursor on this folder so the
+                    // whole folder is redone on the next run.
+                    break;
+                }
+                if !chunk.is_empty() {
+                    self.storage_check_chunk(
+                        &conn,
+                        &storage_map,
+                        root_path,
+                        &chunk,
+                        filename_only,
+                        &dumpster_root,
+                        &mut summary,
+                    )
+                    .await?;
+                    summary.checked += chunk.len();
+                }
+
+                // Folder fully scanned: advance and persist the resume cursor.
+                folder_index += 1;
+                progress.step(folder_index, "Storage check (folders)");
                 progress.checkpoint(self).await;
             }
+
+            summary.failures += walk_errors;
         }
 
         if completed {
