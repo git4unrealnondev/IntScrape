@@ -56,7 +56,16 @@ async fn build_v14(path: &std::path::Path, namespaces: usize, rows_per_ns: u64) 
          CREATE TABLE Jobs (id INTEGER PRIMARY KEY NOT NULL, time INTEGER NOT NULL,
              reptime INTEGER NOT NULL, priority INTEGER NOT NULL,
              is_running BOOL NOT NULL DEFAULT False, recreation TEXT NOT NULL,
-             site TEXT NOT NULL, param TEXT NOT NULL, user_data TEXT NOT NULL);",
+             site TEXT NOT NULL, param TEXT NOT NULL, user_data TEXT NOT NULL);
+          CREATE TABLE Parents (
+              id INTEGER PRIMARY KEY,
+              tag_id INTEGER NOT NULL,
+              relate_tag_id INTEGER NOT NULL,
+              limit_to INTEGER NOT NULL DEFAULT -1,
+              CHECK (tag_id != relate_tag_id));
+          CREATE INDEX idx_parents_rel ON Parents (relate_tag_id, tag_id, limit_to);
+          CREATE INDEX idx_parents_lim ON Parents (limit_to, tag_id, relate_tag_id);
+          CREATE UNIQUE INDEX idx_unique_parents ON Parents (tag_id, relate_tag_id, limit_to);",
     );
     // The partition table name is the *namespace row id*, which is
     // 1-based, not a zero-based loop index.
@@ -149,7 +158,11 @@ async fn migration_14_to_15_backfills_every_partition_row() {
             .unwrap();
         rows.next().await.unwrap().unwrap().get(0).unwrap()
     };
-    assert_eq!(version, 17, "the migration must record version 17 (latest)");
+    assert_eq!(
+        version,
+        crate::DB_VERSION as i64,
+        "the migration must record the latest version"
+    );
 
     let total: i64 = {
         let mut rows = conn
@@ -163,6 +176,23 @@ async fn migration_14_to_15_backfills_every_partition_row() {
         (rows_per_ns * namespaces as u64) as i64,
         "every partition row must be backfilled"
     );
+
+    // The two secondary indexes must exist after the backfill (built in one
+    // shot after the copy, not maintained per row during it).
+    for idx in ["idx_relationship_file_tag", "idx_relationship_namespace"] {
+        let present: i64 = {
+            let mut rows = conn
+                .query(
+                    "SELECT COUNT(*) FROM sqlite_master
+                     WHERE type = 'index' AND name = ?1;",
+                    turso::params_from_iter([turso::Value::from(idx.to_string())]),
+                )
+                .await
+                .unwrap();
+            rows.next().await.unwrap().unwrap().get(0).unwrap()
+        };
+        assert_eq!(present, 1, "migration must create index {idx}");
+    }
 
     // Every row must carry its partition's namespace, which is what keeps
     // the per-namespace recount scoped.

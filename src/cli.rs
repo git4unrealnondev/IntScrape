@@ -6,7 +6,7 @@ use crate::helper_functions;
 use shared_types::DbJobRecreation;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    path::Path,
+    path::{Path, PathBuf},
 };
 use url::Url;
 use walkdir::WalkDir;
@@ -322,15 +322,29 @@ async fn run(
                     }
                 }
 
-                for file in files.clone() {
-                    for ext in ["txt", "json"] {
-                        let test_path =
-                            Path::new(&format!("{}.{}", file.to_string_lossy(), ext)).to_path_buf();
-                        if files.contains(&test_path) {
-                            files.remove(&test_path);
-                            sidecars.insert(file.clone(), test_path);
-                        }
-                    }
+                // Collect sidecar paths by iterating `files` by reference, then
+                // remove them afterwards. Cloning the whole set (millions of
+                // entries at scale) just to iterate while removing was the old
+                // cost.
+                let sidecar_paths: Vec<(PathBuf, PathBuf)> = files
+                    .iter()
+                    .flat_map(|file| {
+                        ["txt", "json"].iter().filter_map(|ext| {
+                            let test_path = Path::new(&format!(
+                                "{}.{}",
+                                file.to_string_lossy(),
+                                ext
+                            ))
+                            .to_path_buf();
+                            files
+                                .contains(&test_path)
+                                .then(|| (file.clone(), test_path))
+                        })
+                    })
+                    .collect();
+                for (file, test_path) in sidecar_paths {
+                    files.remove(&test_path);
+                    sidecars.insert(file, test_path);
                 }
 
                 // Sort so imports (and their log output) are deterministic.

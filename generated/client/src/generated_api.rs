@@ -139,6 +139,30 @@ pub fn get_file_path_async(
 {
     crate::init_data_request_async(crate::SupportedDBRequests::GetFileLocation(file_id))
 }
+/// Gets the on-disk paths for a batch of file ids in one request.
+///
+/// Bulk counterpart of `get_file_path`: one IPC round trip and one chunked
+/// lookup (storage map + location setting loaded once) instead of one round
+/// trip per file. Files that cannot be located are absent from the map.
+#[allow(clippy::too_many_arguments)]
+pub fn get_file_path_bulk(
+    file_ids: Vec<u64>,
+) -> Result<HashMap<u64, String>, Box<dyn std::error::Error>> {
+    crate::init_data_request(crate::SupportedDBRequests::GetFileLocations(file_ids))
+}
+/// Gets the on-disk paths for a batch of file ids in one request.
+///
+/// Bulk counterpart of `get_file_path`: one IPC round trip and one chunked
+/// lookup (storage map + location setting loaded once) instead of one round
+/// trip per file. Files that cannot be located are absent from the map.
+#[allow(clippy::too_many_arguments)]
+pub fn get_file_path_bulk_async(
+    file_ids: Vec<u64>,
+) -> impl std::future::Future<
+    Output = Result<HashMap<u64, String>, Box<dyn std::error::Error + Send + Sync>>,
+> {
+    crate::init_data_request_async(crate::SupportedDBRequests::GetFileLocations(file_ids))
+}
 #[allow(clippy::too_many_arguments)]
 pub fn get_file_hashes(
     file_id: u64,
@@ -174,6 +198,28 @@ pub fn get_file_hashes_all_sha512_async()
 -> impl std::future::Future<Output = Result<Vec<String>, Box<dyn std::error::Error + Send + Sync>>>
 {
     crate::init_data_request_async(crate::SupportedDBRequests::GetAllFileHashesSha512())
+}
+/// Gets every recorded hash in one request: `(file_id, algorithm, digest)`.
+///
+/// Bulk counterpart of `get_file_hashes` for callers that need the whole
+/// `FileHashes` table at once (e.g. the image-dedup plugin building its
+/// digest index): one IPC round trip and one indexed scan instead of one
+/// round trip and one query per file. See `file_hashes_get_all`.
+#[allow(clippy::too_many_arguments)]
+pub fn get_file_hashes_all() -> Result<Vec<(u64, String, String)>, Box<dyn std::error::Error>> {
+    crate::init_data_request(crate::SupportedDBRequests::GetAllFileHashes())
+}
+/// Gets every recorded hash in one request: `(file_id, algorithm, digest)`.
+///
+/// Bulk counterpart of `get_file_hashes` for callers that need the whole
+/// `FileHashes` table at once (e.g. the image-dedup plugin building its
+/// digest index): one IPC round trip and one indexed scan instead of one
+/// round trip and one query per file. See `file_hashes_get_all`.
+#[allow(clippy::too_many_arguments)]
+pub fn get_file_hashes_all_async() -> impl std::future::Future<
+    Output = Result<Vec<(u64, String, String)>, Box<dyn std::error::Error + Send + Sync>>,
+> {
+    crate::init_data_request_async(crate::SupportedDBRequests::GetAllFileHashes())
 }
 /// Resolves files by their secondary hashes in one bulk lookup, keyed by
 /// `(algorithm, digest)`. Omits any hash that does not match a known file.

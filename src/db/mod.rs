@@ -887,6 +887,12 @@ impl TursoDatabase {
                 16 => {
                     self.update_db_16_to_17(&conn).await?;
                 }
+                17 => {
+                    self.update_db_17_to_18(&conn).await?;
+                }
+                18 => {
+                    self.update_db_18_to_19(&conn).await?;
+                }
                 _ => {
                     return Err(turso::Error::Error(format!(
                         "No upgrade path from db schema version {version_num} to {DB_VERSION}"

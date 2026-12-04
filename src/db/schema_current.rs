@@ -40,6 +40,7 @@ CREATE TABLE File
             FOREIGN KEY (storage_id) REFERENCES FileStorageLocations(id) ON DELETE CASCADE ON UPDATE CASCADE
             );
 
+            CREATE INDEX IF NOT EXISTS idx_file_size_null ON File(id) WHERE size_bytes IS NULL;
 ").await;
     }
 
@@ -177,29 +178,6 @@ CREATE INDEX IF NOT EXISTS idx_relationship_namespace ON Relationship (namespace
         self.table_create_parents_v2(conn).await
     }
 
-    pub(in crate::db) async fn table_create_parents_v1(
-        &self,
-        conn: &Connection,
-    ) -> Result<()> {
-        conn.execute_batch("
-CREATE TABLE Parents (
-id INTEGER PRIMARY KEY,
-    tag_id INTEGER NOT NULL,
-    relate_tag_id INTEGER NOT NULL,
-    limit_to INTEGER,
-
-    FOREIGN KEY (tag_id) REFERENCES Tags(id) ON DELETE CASCADE ON UPDATE CASCADE,
-    FOREIGN KEY (relate_tag_id) REFERENCES Tags(id) ON DELETE CASCADE ON UPDATE CASCADE,
-    FOREIGN KEY (limit_to) REFERENCES Tags(id) ON DELETE SET NULL ON UPDATE CASCADE,
-
-    CHECK (tag_id != relate_tag_id)
-);
-
-CREATE INDEX idx_parents_rel ON Parents (relate_tag_id);
-CREATE UNIQUE INDEX idx_unique_parents_null_safe ON Parents (tag_id, relate_tag_id, IFNULL(limit_to, -1));
-").await
-    }
-
     ///
     /// The current `Parents` storage shape (db schema v10 onward).
     ///
@@ -213,8 +191,11 @@ CREATE UNIQUE INDEX idx_unique_parents_null_safe ON Parents (tag_id, relate_tag_
     ///   at 1 (they are rowids), so `-1` is unambiguous.
     /// - `idx_parents_rel` carries all three columns
     ///   `(relate_tag_id, tag_id, limit_to)` so the reverse direction
-    ///   (`child_relationships_get`, `parent_relate_limit_exists`) is served
-    ///   without a rowid hop back to the table b-tree.
+    ///   (`child_relationships_get`) is served without a rowid hop back to
+    ///   the table b-tree. The 2-column `parent_relate_limit_exists`
+    ///   (`relate_tag_id = ? AND limit_to = ?`) is served by the covering
+    ///   `idx_parents_rel_lim (relate_tag_id, limit_to)` instead, which pins
+    ///   both columns without the unconstrained `tag_id` in between.
     ///
     /// The dedupe index keeps the name `idx_unique_parents` (renamed from the
     /// expression variant `idx_unique_parents_null_safe`, which no longer
@@ -245,6 +226,11 @@ id INTEGER PRIMARY KEY,
 
 CREATE INDEX idx_parents_rel ON Parents (relate_tag_id, tag_id, limit_to);
 CREATE INDEX idx_parents_lim ON Parents (limit_to, tag_id, relate_tag_id);
+-- Covering 2-column seek for `parent_relate_limit_exists`
+-- (`WHERE relate_tag_id = ? AND limit_to = ?`): the 3-column
+-- `idx_parents_rel` leaves `tag_id` unconstrained between the two
+-- pinned columns, so it must scan the posting list; this index pins both.
+CREATE INDEX idx_parents_rel_lim ON Parents (relate_tag_id, limit_to);
 CREATE UNIQUE INDEX idx_unique_parents ON Parents (tag_id, relate_tag_id, limit_to);
 ",
         )

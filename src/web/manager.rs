@@ -2445,12 +2445,12 @@ impl DownloadsManager {
                 // Check if the worker loop had previously died/retired by verifying if storage was empty
                 let needs_resurrection = internal_storage.job_storage.is_empty();
 
+                // Track existing ids in a `HashSet` so the dedup is O(1) per
+                // incoming job instead of an O(N) scan (O(N^2) per batch).
+                let mut existing_ids: HashSet<u64> =
+                    internal_storage.job_storage.iter().map(|j| j.id).collect();
                 for new_job in job_storage {
-                    if !internal_storage
-                        .job_storage
-                        .iter()
-                        .any(|j| j.id == new_job.id)
-                    {
+                    if existing_ids.insert(new_job.id) {
                         internal_storage.job_storage.push(new_job.clone());
                     }
                 }

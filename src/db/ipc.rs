@@ -124,6 +124,23 @@ impl TursoDatabase {
             .unwrap_or(None)
     }
 
+    /// Gets the on-disk paths for a batch of file ids in one request.
+    ///
+    /// Bulk counterpart of `get_file_path`: one IPC round trip and one chunked
+    /// lookup (storage map + location setting loaded once) instead of one round
+    /// trip per file. Files that cannot be located are absent from the map.
+    #[ipc(name = "get_file_path_bulk", request = "GetFileLocations")]
+    pub async fn ipc_get_file_path_bulk(&self, file_ids: &[u64]) -> HashMap<u64, String> {
+        let Ok(conn) = self.db.connect() else {
+            return HashMap::new();
+        };
+        self.file_get_physical_path_bulk(&conn, file_ids)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .collect()
+    }
+
     #[ipc(name = "get_file_hashes", request = "GetFileHashes")]
     pub async fn ipc_get_file_hashes(&self, file_id: &u64) -> HashMap<String, String> {
         let Ok(conn) = self.db.connect() else {
@@ -151,6 +168,20 @@ impl TursoDatabase {
         self.file_hashes_get_all_sha512(&conn)
             .await
             .unwrap_or_default()
+    }
+
+    /// Gets every recorded hash in one request: `(file_id, algorithm, digest)`.
+    ///
+    /// Bulk counterpart of `get_file_hashes` for callers that need the whole
+    /// `FileHashes` table at once (e.g. the image-dedup plugin building its
+    /// digest index): one IPC round trip and one indexed scan instead of one
+    /// round trip and one query per file. See `file_hashes_get_all`.
+    #[ipc(name = "get_file_hashes_all", request = "GetAllFileHashes")]
+    pub async fn ipc_get_file_hashes_all(&self) -> Vec<(u64, String, String)> {
+        let Ok(conn) = self.db.connect() else {
+            return Vec::new();
+        };
+        self.file_hashes_get_all(&conn).await.unwrap_or_default()
     }
 
     /// Resolves files by their secondary hashes in one bulk lookup, keyed by
@@ -546,9 +577,17 @@ impl TursoDatabase {
         &self,
         file_ids: &HashSet<u64>,
     ) -> HashMap<u64, HashSet<u64>> {
-        let mut out = HashMap::with_capacity(file_ids.len());
-        for file_id in file_ids {
-            out.insert(*file_id, self.ipc_relationship_get_tag_id(file_id).await);
+        // One chunked `IN (...)` read for the whole page instead of one
+        // connection + query per file. Pre-populate so every requested id is
+        // present (empty set when a file has no tags), matching the old loop.
+        let mut out: HashMap<u64, HashSet<u64>> =
+            file_ids.iter().map(|&id| (id, HashSet::new())).collect();
+        let Ok(conn) = self.db.connect() else {
+            return out;
+        };
+        let ids: Vec<u64> = file_ids.iter().copied().collect();
+        if let Ok(bulk) = self.file_id_get_tag_ids_bulk(&conn, &ids).await {
+            out.extend(bulk);
         }
         out
     }
@@ -575,9 +614,17 @@ impl TursoDatabase {
         &self,
         tag_ids: &HashSet<u64>,
     ) -> HashMap<u64, HashSet<u64>> {
-        let mut out = HashMap::with_capacity(tag_ids.len());
-        for tag_id in tag_ids {
-            out.insert(*tag_id, self.ipc_relationship_get_file_id(tag_id).await);
+        // One chunked `IN (...)` read for the whole page instead of one
+        // connection + query per tag. Pre-populate so every requested id is
+        // present (empty set when a tag has no files), matching the old loop.
+        let mut out: HashMap<u64, HashSet<u64>> =
+            tag_ids.iter().map(|&id| (id, HashSet::new())).collect();
+        let Ok(conn) = self.db.connect() else {
+            return out;
+        };
+        let ids: Vec<u64> = tag_ids.iter().copied().collect();
+        if let Ok(bulk) = self.relationship_get_file_id_bulk(&conn, &ids).await {
+            out.extend(bulk);
         }
         out
     }

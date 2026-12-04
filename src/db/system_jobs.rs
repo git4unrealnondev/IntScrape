@@ -1043,16 +1043,14 @@ impl TursoDatabase {
                 break;
             }
 
-            let file_paths: Vec<(u64, String)> = {
-                let mut out = Vec::new();
-                for &file_id in &file_ids {
-                    if let Ok(Some(path)) = self.file_get_physical_path(&connection, file_id).await
-                    {
-                        out.push((file_id, path));
-                    }
-                }
-                out
-            };
+            // Resolve every path in one bulk call: the storage map and
+            // `SYSTEM_file_location` setting are loaded once for the whole
+            // chunk instead of once per file (which was a full
+            // `FileStorageLocations` scan per file).
+            let file_paths: Vec<(u64, String)> = self
+                .file_get_physical_path_bulk(&connection, &file_ids)
+                .await
+                .unwrap_or_default();
 
             let pending: Vec<(u64, String, String)> = tokio::task::spawn_blocking({
                 let algorithms = algorithms.clone();

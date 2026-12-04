@@ -17,3 +17,6 @@ sha2 = "0.11.0"
 rayon = "1.12.0"
 #webp = "0.3.1"
 
+[dev-dependencies]
+tempfile = "3"
+

@@ -292,6 +292,10 @@ pub async fn send_preserialize(
     conn.get_mut().write_all(inp).await
 }
 
+/// Upper bound on a single IPC frame, to reject a corrupt/hostile length
+/// prefix before allocating. 2 GiB is far above any real request/response.
+const MAX_FRAME_SIZE: u64 = 2 * 1024 * 1024 * 1024;
+
 /// Returns a vec of bytes that represent an object
 pub async fn recieve<T: for<'de> bitcode::Decode<'de>>(
     conn: &mut BufReader<LocalSocketStream>,
@@ -299,6 +303,12 @@ pub async fn recieve<T: for<'de> bitcode::Decode<'de>>(
     let mut u64_b = [0u8; 8];
     conn.read_exact(&mut u64_b).await?;
     let size_of_data = u64::from_ne_bytes(u64_b);
+    if size_of_data > MAX_FRAME_SIZE {
+        return Err(format!(
+            "IPC frame too large: {size_of_data} bytes (cap {MAX_FRAME_SIZE})"
+        )
+        .into());
+    }
 
     let mut data_b = vec![0; size_of_data as usize];
     conn.read_exact(&mut data_b).await?;

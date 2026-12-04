@@ -7079,3 +7079,412 @@ fn db_bench_search_path() {
         }
     });
 }
+
+/// Bulk hash/path endpoints vs the per-file loops they replace.
+///
+/// `file_hashes_get_all` and `file_get_physical_path_bulk` each do one scan for
+/// the whole table; the per-file forms do one query (plus, for paths, a full
+/// `FileStorageLocations` reload) per file. This makes the round-trip
+/// reduction visible at scale.
+#[test]
+#[ignore = "manual benchmark: bulk hash/path endpoints vs per-file loops"]
+fn db_bench_bulk_hashes_and_paths() {
+    let files = env_u64("BENCH_FILES", DEFAULT_FILES);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let fixture = rt.block_on(Fixture::seed(
+        "bulk",
+        files,
+        env_u64("BENCH_TAGS", DEFAULT_TAGS),
+    ));
+    println!("\nBENCH bulk hashes/paths: {}", fixture.describe());
+    let db = fixture.db.clone();
+    let conn = fixture.conn.clone();
+    let ids = fixture.file_ids();
+    let iter_count = env_u64("BENCH_ITERS", 5).max(1);
+    let page: Vec<u64> = ids.iter().copied().take(SQL_CHUNK_SIZE).collect();
+
+    rt.block_on(async {
+        // Hashes: one query per file vs one scan of the whole table.
+        let t = Instant::now();
+        for _ in 0..iter_count {
+            for id in &page {
+                let _ = db.file_hashes_get(&conn, *id).await.unwrap();
+            }
+        }
+        report(
+            "file_hashes_get x N (query per file)",
+            page.len() as u64,
+            iter_count,
+            t.elapsed(),
+        );
+
+        let t = Instant::now();
+        for _ in 0..iter_count {
+            let all = db.file_hashes_get_all(&conn).await.unwrap();
+            assert!(!all.is_empty());
+        }
+        report(
+            "file_hashes_get_all (one scan)",
+            files,
+            iter_count,
+            t.elapsed(),
+        );
+
+        // Paths: per-file (reloads the storage map each call) vs bulk (once).
+        let t = Instant::now();
+        for _ in 0..iter_count {
+            for id in &page {
+                let _ = db.file_get_physical_path(&conn, *id).await.unwrap();
+            }
+        }
+        report(
+            "file_get_physical_path x N",
+            page.len() as u64,
+            iter_count,
+            t.elapsed(),
+        );
+
+        let t = Instant::now();
+        for _ in 0..iter_count {
+            let got = db
+                .file_get_physical_path_bulk(&conn, &page)
+                .await
+                .unwrap();
+            assert!(got.len() <= page.len());
+        }
+        report(
+            "file_get_physical_path_bulk (one scan)",
+            page.len() as u64,
+            iter_count,
+            t.elapsed(),
+        );
+    });
+}
+
+/// Exponential-growth scaling bench.
+///
+/// Grows the `File` table geometrically (1k → 2k → 4k → … up to `SCALE_MAX`)
+/// and, at each size, measures **per-row** latency for four representative
+/// operations: point read (`file_get`), bulk read (`file_get_bulk`), keyset
+/// scan (`file_get_page`), and novel insert (the delta seed itself).
+///
+/// Interpretation: if per-row µs stays roughly flat as rows grow, the op is
+/// O(N) (linear). If per-row µs climbs with N, the op is superlinear — a
+/// per-row cost that doubles when N doubles is O(N²); one that keeps
+/// multiplying is worse. Knobs: SCALE_START (1000), SCALE_MAX (1000000),
+/// SCALE_SAMPLE (2000). Run with `--ignored --nocapture` under `--release`.
+#[test]
+#[ignore = "manual benchmark: per-row latency vs table size"]
+fn db_bench_scaling() {
+    let start = env_u64("SCALE_START", 1000).max(1);
+    let max = env_u64("SCALE_MAX", 1_000_000).max(start);
+    let sample = env_u64("SCALE_SAMPLE", 2000).max(1) as usize;
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let path = bench_db_path("scaling");
+        bench_remove(&path);
+        let should_exit = Arc::new(AtomicBool::new(false));
+        let db = TursoDatabase::new_with_exit(&path, should_exit).await;
+        let conn = db.connect().unwrap();
+        let storage_id = db
+            .file_storage_location_get_or_create(&conn, "scale_storage")
+            .await
+            .unwrap();
+
+        println!("\nBENCH scaling: per-row µs (flat = O(N), rising = superlinear)");
+        println!(
+            "{:>10} {:>11} {:>11} {:>11} {:>11}",
+            "rows", "point", "bulk", "scan", "insert"
+        );
+
+        let per = |e: Duration, n: u64| -> f64 {
+            if n == 0 {
+                0.0
+            } else {
+                e.as_secs_f64() * 1_000_000.0 / n as f64
+            }
+        };
+
+        let mut current = 0u64;
+        let mut next_i = 0u64;
+        let mut size = start;
+        loop {
+            let delta = size.saturating_sub(current);
+
+            // Novel insert = seeding the delta (also grows the table).
+            let mut pending: Vec<FileInternal> = Vec::with_capacity(SQL_CHUNK_SIZE);
+            let mut ids: Vec<u64> = Vec::with_capacity(delta as usize);
+            let t = Instant::now();
+            let mut to_add = delta;
+            while to_add > 0 {
+                let take = to_add.min(SQL_CHUNK_SIZE as u64) as usize;
+                pending.clear();
+                for _ in 0..take {
+                    pending.push(FileInternal {
+                        id: None,
+                        hash: format!("{next_i:064x}"),
+                        extension: "jpg".into(),
+                        storage_id,
+                        size_bytes: Some(1024),
+                    });
+                    next_i += 1;
+                }
+                ids.extend(resolve_file_ids(&db, &conn, std::mem::take(&mut pending)).await);
+                to_add -= take as u64;
+            }
+            let insert_e = t.elapsed();
+            current = size;
+
+            let sample_ids: Vec<u64> = ids.iter().rev().take(sample).copied().collect();
+            let rows = sample_ids.len() as u64;
+
+            let t = Instant::now();
+            for id in &sample_ids {
+                let _ = db.file_get(&conn, id).await.unwrap();
+            }
+            let point_e = t.elapsed();
+
+            let t = Instant::now();
+            let _ = db.file_get_bulk(&conn, &sample_ids).await.unwrap();
+            let bulk_e = t.elapsed();
+
+            let t = Instant::now();
+            let mut after = 0u64;
+            let mut scanned = 0u64;
+            while scanned < rows {
+                let page = db
+                    .file_get_page(&conn, after, SQL_CHUNK_SIZE)
+                    .await
+                    .unwrap();
+                if page.is_empty() {
+                    break;
+                }
+                after = page.last().and_then(|f| f.id).unwrap_or(after);
+                scanned += page.len() as u64;
+            }
+            let scan_e = t.elapsed();
+
+            println!(
+                "{:>10} {:>11.3} {:>11.3} {:>11.3} {:>11.3}",
+                size,
+                per(point_e, rows),
+                per(bulk_e, rows),
+                per(scan_e, scanned),
+                per(insert_e, delta)
+            );
+
+            if size >= max {
+                break;
+            }
+            size = (size * 2).min(max);
+            if size <= current {
+                break;
+            }
+        }
+
+        drop(conn);
+        db.shutdown().await;
+        bench_remove(&path);
+    });
+}
+
+/// Backfill ordering bench: load N rows into the flat `Relationship` table the
+/// old way (create the two secondary indexes first, then `INSERT ... SELECT`
+/// maintaining them per row) vs the new way (load with only the PK, then build
+/// the two indexes in one shot). Times both on identical data.
+/// Knob: BACKFILL_ROWS (200000). Run with `--ignored --nocapture` in release.
+#[test]
+#[ignore = "manual benchmark: backfill with vs without secondary indexes"]
+fn bench_backfill_index_ordering() {
+    let n = env_u64("BACKFILL_ROWS", 200_000);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let path = bench_db_path("backfill");
+        bench_remove(&path);
+        let db = TursoDatabase::new_with_exit(&path, Arc::new(AtomicBool::new(false))).await;
+        let conn = db.connect().unwrap();
+
+        // A v14-style partition with its own (file_id) index, like the real fixture.
+        conn.execute_batch(
+            "CREATE TABLE Relationship_1 (
+                file_id INTEGER NOT NULL,
+                tag_id INTEGER NOT NULL,
+                PRIMARY KEY (tag_id, file_id));
+             CREATE INDEX idx_Relationship_1_tag_file ON Relationship_1 (file_id);",
+        )
+        .await
+        .unwrap();
+        let mut i = 1i64;
+        while i <= n as i64 {
+            let take = (n as i64 - i + 1).min(SQL_CHUNK_SIZE as i64) as usize;
+            let ph = std::iter::repeat_n("(?, ?)", take)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!("INSERT INTO Relationship_1 (file_id, tag_id) VALUES {ph}");
+            let params: Vec<Value> = (0..take)
+                .flat_map(|k| {
+                    let v = i + k as i64;
+                    [Value::from(v), Value::from(v)]
+                })
+                .collect();
+            conn.execute(&sql, params_from_iter(params)).await.unwrap();
+            i += take as i64;
+        }
+
+        // OLD: indexes first, then the copy maintains them per row.
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS Relationship;
+             CREATE TABLE Relationship (file_id INTEGER NOT NULL, tag_id INTEGER NOT NULL,
+                 namespace INTEGER NOT NULL, PRIMARY KEY (tag_id, file_id));
+             CREATE INDEX IF NOT EXISTS idx_relationship_file_tag ON Relationship (file_id, tag_id);
+             CREATE INDEX IF NOT EXISTS idx_relationship_namespace ON Relationship (namespace, tag_id, file_id);",
+        )
+        .await
+        .unwrap();
+        let t = Instant::now();
+        let old_copied = conn
+            .execute(
+                "INSERT OR IGNORE INTO Relationship (file_id, tag_id, namespace)
+                 SELECT file_id, tag_id, 1 FROM Relationship_1",
+                (),
+            )
+            .await
+            .unwrap();
+        let old_e = t.elapsed();
+
+        // NEW: load with only the PK, then build the two indexes.
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS Relationship;
+             CREATE TABLE Relationship (file_id INTEGER NOT NULL, tag_id INTEGER NOT NULL,
+                 namespace INTEGER NOT NULL, PRIMARY KEY (tag_id, file_id));",
+        )
+        .await
+        .unwrap();
+        let t = Instant::now();
+        let new_copied = conn
+            .execute(
+                "INSERT OR IGNORE INTO Relationship (file_id, tag_id, namespace)
+                 SELECT file_id, tag_id, 1 FROM Relationship_1",
+                (),
+            )
+            .await
+            .unwrap();
+        let new_insert_e = t.elapsed();
+        let t = Instant::now();
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_relationship_file_tag ON Relationship (file_id, tag_id);
+             CREATE INDEX IF NOT EXISTS idx_relationship_namespace ON Relationship (namespace, tag_id, file_id);",
+        )
+        .await
+        .unwrap();
+        let new_index_e = t.elapsed();
+        let new_total = new_insert_e + new_index_e;
+
+        assert_eq!(old_copied, new_copied, "both strategies copy the same rows");
+        println!(
+            "backfill {n} rows: OLD (indexes-first) {old_e:?} | NEW insert {new_insert_e:?} + build {new_index_e:?} = {new_total:?} | {:.1}×",
+            old_e.as_secs_f64() / new_total.as_secs_f64().max(1e-9)
+        );
+
+        drop(conn);
+        db.shutdown().await;
+        bench_remove(&path);
+    });
+}
+
+/// Parents-rebuild ordering bench: the 6→7 / 9→10 style rebuild (create the new
+/// `Parents`, copy from `Parents_old`, drop old) done indexes-first vs
+/// load-then-index. Times both on identical data. Knob: PARENTS_REBUILD_ROWS
+/// (200000). Run with `--ignored --nocapture` in release.
+#[test]
+#[ignore = "manual benchmark: parents rebuild with vs without indexes"]
+fn bench_parents_rebuild_index_ordering() {
+    let n = env_u64("PARENTS_REBUILD_ROWS", 200_000);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let path = bench_db_path("prebuild");
+        bench_remove(&path);
+        let db = TursoDatabase::new_with_exit(&path, Arc::new(AtomicBool::new(false))).await;
+        let conn = db.connect().unwrap();
+
+        // A Parents_old-shaped source table (no FKs, to isolate index cost).
+        conn.execute_batch(
+            "CREATE TABLE Parents_old (
+                id INTEGER PRIMARY KEY,
+                tag_id INTEGER NOT NULL,
+                relate_tag_id INTEGER NOT NULL,
+                limit_to INTEGER);",
+        )
+        .await
+        .unwrap();
+        let mut i = 1i64;
+        while i <= n as i64 {
+            let take = (n as i64 - i + 1).min(SQL_CHUNK_SIZE as i64) as usize;
+            let ph = std::iter::repeat_n("(?, ?, ?)", take)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!("INSERT INTO Parents_old (tag_id, relate_tag_id, limit_to) VALUES {ph}");
+            let mut params: Vec<Value> = Vec::with_capacity(take * 3);
+            for k in 0..take {
+                let v = i + k as i64;
+                params.push(Value::from(v));        // tag_id
+                params.push(Value::from(v % 1000)); // relate_tag_id (shared hubs)
+                params.push(Value::from(if v % 3 == 0 { -1 } else { v % 50 }));
+            }
+            conn.execute(&sql, params_from_iter(params)).await.unwrap();
+            i += take as i64;
+        }
+
+        let copy_sql =
+            "INSERT INTO Parents (tag_id, relate_tag_id, limit_to)
+             SELECT tag_id, relate_tag_id, limit_to FROM Parents_old
+             GROUP BY tag_id, relate_tag_id, limit_to";
+
+        // OLD: indexes first, copy maintains them.
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS Parents;
+             CREATE TABLE Parents (id INTEGER PRIMARY KEY, tag_id INTEGER NOT NULL,
+                 relate_tag_id INTEGER NOT NULL, limit_to INTEGER NOT NULL DEFAULT -1);
+             CREATE INDEX idx_parents_rel ON Parents (relate_tag_id, tag_id, limit_to);
+             CREATE INDEX idx_parents_lim ON Parents (limit_to, tag_id, relate_tag_id);
+             CREATE UNIQUE INDEX idx_unique_parents ON Parents (tag_id, relate_tag_id, limit_to);",
+        )
+        .await
+        .unwrap();
+        let t = Instant::now();
+        conn.execute(copy_sql, ()).await.unwrap();
+        let old_e = t.elapsed();
+
+        // NEW: load with only the PK, then build the indexes.
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS Parents;
+             CREATE TABLE Parents (id INTEGER PRIMARY KEY, tag_id INTEGER NOT NULL,
+                 relate_tag_id INTEGER NOT NULL, limit_to INTEGER NOT NULL DEFAULT -1);",
+        )
+        .await
+        .unwrap();
+        let t = Instant::now();
+        conn.execute(copy_sql, ()).await.unwrap();
+        let new_copy_e = t.elapsed();
+        let t = Instant::now();
+        conn.execute_batch(
+            "CREATE INDEX idx_parents_rel ON Parents (relate_tag_id, tag_id, limit_to);
+             CREATE INDEX idx_parents_lim ON Parents (limit_to, tag_id, relate_tag_id);
+             CREATE UNIQUE INDEX idx_unique_parents ON Parents (tag_id, relate_tag_id, limit_to);",
+        )
+        .await
+        .unwrap();
+        let new_idx_e = t.elapsed();
+        let new_total = new_copy_e + new_idx_e;
+
+        println!(
+            "parents rebuild {n} rows: OLD (indexes-first) {old_e:?} | NEW copy {new_copy_e:?} + build {new_idx_e:?} = {new_total:?} | {:.1}×",
+            old_e.as_secs_f64() / new_total.as_secs_f64().max(1e-9)
+        );
+
+        drop(conn);
+        db.shutdown().await;
+        bench_remove(&path);
+    });
+}

@@ -307,6 +307,34 @@ impl TursoDatabase {
         Ok(out)
     }
 
+    /// Gets every recorded hash in one indexed scan: `(file_id, algorithm,
+    /// digest)`, ordered by `file_id, algorithm`.
+    ///
+    /// Bulk counterpart of `file_hashes_get` for callers that need every file's
+    /// hashes at once (e.g. the image-dedup plugin building its digest index):
+    /// one IPC round trip and one scan instead of one round trip + one query per
+    /// file. The `idx_fh_file_alg` index covers the `(file_id, algorithm)`
+    /// ordering, so there is no sorter.
+    pub(in crate::db) async fn file_hashes_get_all(
+        &self,
+        conn: &Connection,
+    ) -> Result<Vec<(u64, String, String)>> {
+        let mut out = Vec::new();
+        let mut rows = conn
+            .query(
+                "SELECT file_id, algorithm, digest FROM FileHashes
+                 ORDER BY file_id, algorithm;",
+                (),
+            )
+            .await?;
+
+        while let Some(row) = rows.next().await? {
+            out.push((row.get(0)?, row.get(1)?, row.get(2)?));
+        }
+
+        Ok(out)
+    }
+
     /// Gets every file id in the database.
     pub(in crate::db) async fn file_id_get_all(
         &self,
@@ -328,14 +356,37 @@ impl TursoDatabase {
         conn: &Connection,
         namespace_id: u64,
     ) -> Result<HashSet<u64>> {
-        let sql = "SELECT DISTINCT file_id FROM Relationship
-                   WHERE tag_id IN (SELECT id FROM Tags WHERE namespace = ?1);"
-            .to_string();
+        // Resolve the namespace's tag ids (`idx_tags_namespace`), then a chunked
+        // `tag_id IN (...)` over the `Relationship` primary key. The old
+        // `SELECT DISTINCT file_id ... WHERE tag_id IN (subquery)` deduped the
+        // whole namespace's file set in a sorter and left the `IN (subquery)`
+        // to the planner; the `HashSet` dedups for free and the chunking keeps
+        // each statement's `IN` list bounded. This is the path that matters for
+        // the few namespaces with a very large number of tags.
+        let tag_ids: Vec<i64> = {
+            let mut ids = Vec::new();
+            let mut rows = conn
+                .query(
+                    "SELECT id FROM Tags WHERE namespace = ?1;",
+                    (namespace_id as i64,),
+                )
+                .await?;
+            while let Some(row) = rows.next().await? {
+                ids.push(row.get(0)?);
+            }
+            ids
+        };
 
         let mut out = HashSet::new();
-        let mut rows = conn.query(&sql, (namespace_id as i64,)).await?;
-        while let Some(row) = rows.next().await? {
-            out.insert(row.get(0)?);
+        for chunk in tag_ids.chunks(SQL_CHUNK_SIZE) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!("SELECT file_id FROM Relationship WHERE tag_id IN ({placeholders})");
+            let mut rows = conn.query(&sql, params_from_iter(chunk.to_vec())).await?;
+            while let Some(row) = rows.next().await? {
+                out.insert(row.get(0)?);
+            }
         }
 
         Ok(out)
@@ -349,31 +400,108 @@ impl TursoDatabase {
     ) -> Result<Option<String>> {
         let file = self.file_get(conn, &file_id).await?;
         let file_storage_map = self.file_storage_get_all(conn).await?;
+        let extra_locations = self
+            .setting_get_sql(conn, "SYSTEM_file_location")
+            .await
+            .ok()
+            .flatten()
+            .and_then(|setting| setting.param);
 
+        Ok(self
+            .file_resolve_physical_path(
+                conn,
+                file_id,
+                &file,
+                &file_storage_map,
+                extra_locations.as_deref(),
+            )
+            .await)
+    }
+
+    /// Resolves the on-disk path for a batch of files, loading the storage map
+    /// and `SYSTEM_file_location` setting once instead of once per file.
+    ///
+    /// `file_get_physical_path` reloads the whole `FileStorageLocations` table
+    /// and the location setting for every file; at millions of files that turns
+    /// a chunked walk into `O(chunk)` full-table scans. This bulk form does the
+    /// two lookups once, fetches all file rows with `file_get_bulk`, then
+    /// resolves each path in memory. The per-file `canonicalize`/`stat` syscalls
+    /// remain (they must hit the filesystem), but the DB round trips do not.
+    pub(in crate::db) async fn file_get_physical_path_bulk(
+        &self,
+        conn: &Connection,
+        file_ids: &[u64],
+    ) -> Result<Vec<(u64, String)>> {
+        let mut out = Vec::new();
+        if file_ids.is_empty() {
+            return Ok(out);
+        }
+
+        let file_storage_map = self.file_storage_get_all(conn).await?;
+        let extra_locations = self
+            .setting_get_sql(conn, "SYSTEM_file_location")
+            .await
+            .ok()
+            .flatten()
+            .and_then(|setting| setting.param);
+        let files = self.file_get_bulk(conn, file_ids).await?;
+
+        for &file_id in file_ids {
+            let Some(file) = files.get(&file_id) else {
+                continue;
+            };
+            if let Some(path) = self
+                .file_resolve_physical_path(
+                    conn,
+                    file_id,
+                    file,
+                    &file_storage_map,
+                    extra_locations.as_deref(),
+                )
+                .await
+            {
+                out.push((file_id, path));
+            }
+        }
+
+        Ok(out)
+    }
+
+    /// Resolves one already-fetched file row against pre-fetched storage
+    /// locations and the extra-location setting. Shared by the single- and
+    /// bulk-file path resolvers so the lookup logic cannot drift between them.
+    async fn file_resolve_physical_path(
+        &self,
+        conn: &Connection,
+        file_id: u64,
+        file: &FileInternal,
+        file_storage_map: &HashMap<u64, String>,
+        extra_locations: Option<&str>,
+    ) -> Option<String> {
         // Check the file's recorded default location first, so a file that is
         // already in the right place is returned without a DB write.
         if let Some(default_path) = file_storage_map.get(&file.storage_id)
-            && let Some(good_path) = file_on_disk(&file, default_path)
+            && let Some(good_path) = file_on_disk(file, default_path)
             && let Ok(final_path) = good_path.canonicalize()
         {
-            return Ok(Some(final_path.to_string_lossy().to_string()));
+            return Some(final_path.to_string_lossy().to_string());
         }
 
         // Then the other configured locations. If the file is found under one of
         // these (i.e. not its default), persist the new `storage_id` so later
         // lookups go straight there.
-        for (storage_id, base_path) in &file_storage_map {
+        for (storage_id, base_path) in file_storage_map {
             if *storage_id == file.storage_id {
                 continue;
             }
-            if let Some(good_path) = file_on_disk(&file, base_path)
+            if let Some(good_path) = file_on_disk(file, base_path)
                 && let Ok(final_path) = good_path.canonicalize()
             {
                 let _ = conn.execute(
                     "UPDATE File SET storage_id = ?1 WHERE id = ?2",
                     (*storage_id as i64, file_id as i64),
                 );
-                return Ok(Some(final_path.to_string_lossy().to_string()));
+                return Some(final_path.to_string_lossy().to_string());
             }
         }
 
@@ -381,23 +509,21 @@ impl TursoDatabase {
         // (or colon-separated paths) to search after the configured locations.
         // There is no storage row to update for these, so the file is returned
         // as-is.
-        if let Ok(Some(setting)) = self.setting_get_sql(conn, "SYSTEM_file_location").await
-            && let Some(param) = setting.param
-        {
+        if let Some(param) = extra_locations {
             for extra in param
                 .split(':')
                 .map(|path| path.trim().to_string())
                 .filter(|path| !path.is_empty())
             {
-                if let Some(good_path) = file_on_disk(&file, &extra)
+                if let Some(good_path) = file_on_disk(file, &extra)
                     && let Ok(final_path) = good_path.canonicalize()
                 {
-                    return Ok(Some(final_path.to_string_lossy().to_string()));
+                    return Some(final_path.to_string_lossy().to_string());
                 }
             }
         }
 
-        Ok(None)
+        None
     }
 
     /// Deletes a file: its bytes on disk, its hash rows, its relationships, and

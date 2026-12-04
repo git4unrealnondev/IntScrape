@@ -1849,6 +1849,8 @@ impl TursoDatabase {
                         "DROP INDEX IF EXISTS idx_parents_lim;
                          CREATE INDEX IF NOT EXISTS idx_parents_rel
                              ON Parents (relate_tag_id, tag_id, limit_to);
+                         CREATE INDEX IF NOT EXISTS idx_parents_rel_lim
+                             ON Parents (relate_tag_id, limit_to);
                          CREATE UNIQUE INDEX IF NOT EXISTS idx_unique_parents_null_safe
                              ON Parents (tag_id, relate_tag_id, IFNULL(limit_to, -1));",
                     )
@@ -1870,6 +1872,7 @@ impl TursoDatabase {
                 "ALTER TABLE Parents RENAME TO Parents_old;
                  DROP INDEX IF EXISTS idx_parents_lim;
                  DROP INDEX IF EXISTS idx_parents_rel;
+                 DROP INDEX IF EXISTS idx_parents_rel_lim;
                  DROP INDEX IF EXISTS idx_unique_parents_null_safe;
                  DROP INDEX IF EXISTS idx_unique_parents;",
             )

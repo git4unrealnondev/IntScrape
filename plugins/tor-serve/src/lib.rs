@@ -209,14 +209,11 @@ async fn load_policy(
         .unwrap_or_else(|| Ok(SearchPolicy::default()))
 }
 
-async fn permitted(
-    policy: &SearchPolicy,
-    file_id: u64,
-    extension: &str,
-    tags: &HashSet<Tag>,
-) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
-    let allowed = permitted_tags(policy, extension, tags);
-    Ok(allowed && client::get_file_path_async(file_id).await?.is_some())
+/// Whether a file is allowed by the policy. Callers have already resolved the
+/// file's path (a missing path is handled before this is called), so this does
+/// not re-query the DB just to check existence.
+fn permitted(policy: &SearchPolicy, extension: &str, tags: &HashSet<Tag>) -> bool {
+    permitted_tags(policy, extension, tags)
 }
 
 fn permitted_tags(policy: &SearchPolicy, extension: &str, tags: &HashSet<Tag>) -> bool {
@@ -462,39 +459,56 @@ async fn search(
                 .into_response();
         }
     };
+    // Bulk-resolve everything for the whole page in a fixed number of IPC
+    // round trips instead of ~3 per file (path + relationships + tags).
+    let file_ids: Vec<u64> = ids;
+    let paths = match client::get_file_path_bulk_async(file_ids.clone()).await {
+        Ok(paths) => paths,
+        Err(error) => {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+                .into_response();
+        }
+    };
+    let rels = match client::relationship_get_tagid_many_async(
+        file_ids.iter().copied().collect(),
+    )
+    .await
+    {
+        Ok(rels) => rels,
+        Err(error) => {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+                .into_response();
+        }
+    };
+    let all_tag_ids: HashSet<u64> = rels.values().flatten().copied().collect();
+    let tags_by_id = match client::get_tag_id_bulk_async(all_tag_ids).await {
+        Ok(tags) => tags,
+        Err(error) => {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
+                .into_response();
+        }
+    };
+
     let mut results = Vec::new();
-    for file_id in ids {
-        let path = match client::get_file_path_async(file_id).await {
-            Ok(Some(path)) => path,
-            Ok(None) => continue,
-            Err(error) => {
-                return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
-                    .into_response();
-            }
+    for file_id in file_ids {
+        let Some(path) = paths.get(&file_id) else {
+            continue;
         };
-        let extension = PathBuf::from(&path)
+        let extension = PathBuf::from(path)
             .extension()
             .and_then(|extension| extension.to_str())
             .unwrap_or_default()
             .to_ascii_lowercase();
-        let tag_ids = match client::relationship_get_tagid_async(file_id).await {
-            Ok(tag_ids) => tag_ids,
-            Err(error) => {
-                return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
-                    .into_response();
-            }
-        };
-        let file_tags = match client::get_tag_id_bulk_async(tag_ids).await {
-            Ok(tags) => tags.into_values().collect(),
-            Err(error) => {
-                return json_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())
-                    .into_response();
-            }
-        };
-        if permitted(&policy, file_id, &extension, &file_tags)
-            .await
-            .unwrap_or(false)
-        {
+        let file_tags: HashSet<Tag> = rels
+            .get(&file_id)
+            .map(|tag_ids| {
+                tag_ids
+                    .iter()
+                    .filter_map(|id| tags_by_id.get(id).cloned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if permitted(&policy, &extension, &file_tags) {
             results.push(SearchResult {
                 file_id,
                 extension: Some(extension),
@@ -713,10 +727,7 @@ async fn get_file_tags(
                 .and_then(|value| value.to_str())
                 .unwrap_or_default()
                 .to_ascii_lowercase();
-            if permitted(&policy, file_id, &extension, &tags)
-                .await
-                .unwrap_or(false)
-            {
+            if permitted(&policy, &extension, &tags) {
                 return Json(tags).into_response();
             }
         }
@@ -804,10 +815,7 @@ async fn get_file_metadata(
         .and_then(|value| value.to_str())
         .unwrap_or_default();
     let tag_set = tags.iter().cloned().collect();
-    if !permitted(&policy, file_id, extension, &tag_set)
-        .await
-        .unwrap_or(false)
-    {
+    if !permitted(&policy, extension, &tag_set) {
         return StatusCode::NOT_FOUND.into_response();
     }
     let hashes = match client::get_file_hashes_async(file_id).await {
@@ -854,10 +862,7 @@ async fn get_file(
             Ok(policy) => policy,
             Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         };
-        if !permitted(&policy, file_id, extension, &tags)
-            .await
-            .unwrap_or(false)
-        {
+        if !permitted(&policy, extension, &tags) {
             return StatusCode::NOT_FOUND.into_response();
         }
 
@@ -1121,5 +1126,49 @@ mod tests {
         let tags = HashSet::from([tag("safe")]);
 
         assert!(permitted_tags(&policy, "jpg", &tags));
+    }
+
+    #[test]
+    fn required_tag_must_be_present() {
+        let policy = SearchPolicy {
+            required_tags: HashSet::from(["safe".to_owned()]),
+            ..Default::default()
+        };
+        assert!(permitted_tags(&policy, "jpg", &HashSet::from([tag("safe")])));
+        assert!(!permitted_tags(&policy, "jpg", &HashSet::from([tag("other")])));
+    }
+
+    #[test]
+    fn extension_allowlist_is_enforced() {
+        let policy = SearchPolicy {
+            allowed_extensions: Some(HashSet::from(["png".to_owned()])),
+            ..Default::default()
+        };
+        assert!(permitted_tags(&policy, "png", &HashSet::new()));
+        assert!(!permitted_tags(&policy, "jpg", &HashSet::new()));
+    }
+
+    #[test]
+    fn matching_is_case_insensitive() {
+        let policy = SearchPolicy {
+            denied_tags: HashSet::from(["unsafe".to_owned()]),
+            allowed_extensions: Some(HashSet::from(["png".to_owned()])),
+            ..Default::default()
+        };
+        // Uppercase extension and tag name must still match the lowercased policy.
+        assert!(!permitted_tags(&policy, "PNG", &HashSet::from([tag("UNSAFE")])));
+        assert!(permitted_tags(&policy, "PNG", &HashSet::from([tag("SAFE")])));
+    }
+
+    #[test]
+    fn permitted_wrapper_matches_permitted_tags() {
+        // `permitted` no longer re-checks the DB; it must equal the pure check.
+        let policy = SearchPolicy {
+            denied_tags: HashSet::from(["unsafe".to_owned()]),
+            ..Default::default()
+        };
+        let tags = HashSet::from([tag("unsafe")]);
+        assert_eq!(permitted(&policy, "jpg", &tags), permitted_tags(&policy, "jpg", &tags));
+        assert!(!permitted(&policy, "jpg", &tags));
     }
 }

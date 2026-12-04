@@ -124,6 +124,39 @@ impl TursoDatabase {
         Ok(out)
     }
 
+    /// Gets the `file_ids` for a batch of `tag_id`s in one chunked read.
+    ///
+    /// Bulk counterpart of `relationship_get_file_id`: one `IN (...)` statement
+    /// per `SQL_CHUNK_SIZE` tags instead of one query per tag. The primary key
+    /// `(tag_id, file_id)` covers the read. Ids with no relationships are
+    /// simply absent from the result.
+    pub(in crate::db) async fn relationship_get_file_id_bulk(
+        &self,
+        conn: &Connection,
+        tag_ids: &[u64],
+    ) -> Result<HashMap<u64, HashSet<u64>>> {
+        let mut out: HashMap<u64, HashSet<u64>> = HashMap::new();
+        if tag_ids.is_empty() {
+            return Ok(out);
+        }
+
+        for chunk in tag_ids.chunks(SQL_CHUNK_SIZE) {
+            let placeholders = numbered_placeholders(chunk.len());
+            let sql = format!(
+                "SELECT tag_id, file_id FROM Relationship WHERE tag_id IN ({placeholders})"
+            );
+            let params: Vec<Value> = chunk.iter().map(|id| Value::from(*id as i64)).collect();
+            let mut rows = conn.query(&sql, params_from_iter(params)).await?;
+            while let Some(row) = rows.next().await? {
+                let t_id: u64 = row.get(0)?;
+                let f_id: u64 = row.get(1)?;
+                out.entry(t_id).or_default().insert(f_id);
+            }
+        }
+
+        Ok(out)
+    }
+
     /// Gets the `tag_ids` for a file filtered to a single namespace.
     pub(in crate::db) async fn file_id_get_tag_ids_filtered(
         &self,
@@ -156,18 +189,53 @@ impl TursoDatabase {
         conn: &Connection,
         tag_id: u64,
     ) -> Result<HashSet<u64>> {
-        // One seek on the primary key for the tag itself, one for the
-        // parents it declares, unioned and deduplicated.
-        let sql = "SELECT DISTINCT file_id FROM Relationship
-                   WHERE tag_id = ?1
-                      OR tag_id IN (
-                          SELECT Parents.relate_tag_id FROM Parents WHERE Parents.tag_id = ?1
-                      );";
+        // Two index-driven reads unioned in the `HashSet` (which dedups, so no
+        // SQL `DISTINCT` sorter): files carrying the structural tag itself,
+        // plus files carrying any tag it declares as a parent. The previous
+        // single `tag_id = ? OR tag_id IN (subquery)` made the planner evaluate
+        // an `OR` whose right arm is a subquery — on large relationship tables
+        // that degrades to a scan; splitting it keeps both arms primary-key
+        // seeks and the parent arm chunked (the planner is ~quadratic in
+        // `IN`-list size).
         let mut out = HashSet::new();
-        let mut rows = conn.query(sql, (tag_id as i64,)).await?;
+
+        let mut rows = conn
+            .query(
+                "SELECT file_id FROM Relationship WHERE tag_id = ?1;",
+                (tag_id as i64,),
+            )
+            .await?;
         while let Some(row) = rows.next().await? {
             out.insert(row.get(0)?);
         }
+
+        // The parent tag ids this structural tag declares (`idx_unique_parents`
+        // covers `tag_id = ?`).
+        let parent_ids: Vec<i64> = {
+            let mut ids = Vec::new();
+            let mut rows = conn
+                .query(
+                    "SELECT relate_tag_id FROM Parents WHERE tag_id = ?1;",
+                    (tag_id as i64,),
+                )
+                .await?;
+            while let Some(row) = rows.next().await? {
+                ids.push(row.get(0)?);
+            }
+            ids
+        };
+
+        for chunk in parent_ids.chunks(SQL_CHUNK_SIZE) {
+            let placeholders = numbered_placeholders(chunk.len());
+            let sql = format!(
+                "SELECT file_id FROM Relationship WHERE tag_id IN ({placeholders})"
+            );
+            let mut rows = conn.query(&sql, params_from_iter(chunk.to_vec())).await?;
+            while let Some(row) = rows.next().await? {
+                out.insert(row.get(0)?);
+            }
+        }
+
         Ok(out)
     }
 
@@ -186,11 +254,7 @@ impl TursoDatabase {
         conn: &Connection,
         tag_ids: &HashSet<u64>,
     ) -> Result<HashMap<u64, Vec<TagParents>>> {
-        let mut out = HashMap::new();
-        for tag_id in tag_ids {
-            out.insert(*tag_id, self.parent_relationships_get(conn, *tag_id).await?);
-        }
-        Ok(out)
+        self.parents_by_column_many(conn, "tag_id", tag_ids).await
     }
 
     /// Gets every child relation that points at a parent tag.
@@ -209,11 +273,8 @@ impl TursoDatabase {
         conn: &Connection,
         tag_ids: &HashSet<u64>,
     ) -> Result<HashMap<u64, Vec<TagParents>>> {
-        let mut out = HashMap::new();
-        for tag_id in tag_ids {
-            out.insert(*tag_id, self.child_relationships_get(conn, *tag_id).await?);
-        }
-        Ok(out)
+        self.parents_by_column_many(conn, "relate_tag_id", tag_ids)
+            .await
     }
 
     /// Gets every child-parent relation whose `limit_to` qualifier is
@@ -280,6 +341,47 @@ impl TursoDatabase {
                 relate_tag_id: row.get(1)?,
                 limit_to: parents_limit_decode(row.get(2)?),
             });
+        }
+
+        Ok(out)
+    }
+
+    /// Bulk form of `parents_by_column`: one chunked `IN (...)` read per
+    /// `SQL_CHUNK_SIZE` tags instead of one query per tag. Rows are grouped by
+    /// the requested column (`tag_id` or `relate_tag_id`); every requested id is
+    /// present in the result, with an empty `Vec` when it has no relations.
+    async fn parents_by_column_many(
+        &self,
+        conn: &Connection,
+        column: &str,
+        values: &HashSet<u64>,
+    ) -> Result<HashMap<u64, Vec<TagParents>>> {
+        let mut out: HashMap<u64, Vec<TagParents>> =
+            values.iter().map(|&id| (id, Vec::new())).collect();
+        if values.is_empty() {
+            return Ok(out);
+        }
+
+        // Column index in the `SELECT tag_id, relate_tag_id, limit_to` row.
+        let key_col = if column == "tag_id" { 0 } else { 1 };
+        let ids: Vec<i64> = values.iter().map(|&id| id as i64).collect();
+        for chunk in ids.chunks(SQL_CHUNK_SIZE) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT tag_id, relate_tag_id, limit_to FROM Parents WHERE {column} IN ({placeholders});"
+            );
+
+            let mut rows = conn.query(&sql, params_from_iter(chunk.to_vec())).await?;
+            while let Some(row) = rows.next().await? {
+                let key: i64 = row.get(key_col)?;
+                out.entry(key as u64).or_default().push(TagParents {
+                    tag_id: row.get(0)?,
+                    relate_tag_id: row.get(1)?,
+                    limit_to: parents_limit_decode(row.get(2)?),
+                });
+            }
         }
 
         Ok(out)

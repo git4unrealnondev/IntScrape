@@ -16,7 +16,7 @@
 //!   * `dedup_mark(digest, mark)` / `dedup_marks()` — keep/discard marks.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use shared_types::{
     CallbackCustomDataReturning, CallbackInfoInput, CVec, DbSettingsObj, FileTagAction,
@@ -75,18 +75,19 @@ fn index() -> &'static DigestMap {
 
 fn build_index() -> DigestMap {
     let mut map = DigestMap::new();
-    let file_ids = match client::get_file_ids_all() {
-        Ok(ids) => ids,
+    // One bulk request for the whole `FileHashes` table instead of one
+    // `get_file_hashes` round trip per file (which was O(files) IPC calls +
+    // queries at startup). The plugin only cares about the `ImageHash` rows.
+    let all = match client::get_file_hashes_all() {
+        Ok(rows) => rows,
         Err(error) => {
-            log_once(format!("{PLUGIN_NAME}: cannot read file ids: {error}"));
+            log_once(format!("{PLUGIN_NAME}: cannot read file hashes: {error}"));
             return map;
         }
     };
-    for file_id in file_ids {
-        if let Ok(hashes) = client::get_file_hashes(file_id)
-            && let Some(digest) = hashes.get(HASH_ALGORITHM)
-        {
-            map.entry(digest.clone()).or_default().insert(file_id);
+    for (file_id, algorithm, digest) in all {
+        if algorithm == HASH_ALGORITHM {
+            map.entry(digest).or_default().insert(file_id);
         }
     }
     map
@@ -325,10 +326,159 @@ fn u64s(input: &CallbackInfoInput) -> Vec<u64> {
 // Callback bodies
 // ---------------------------------------------------------------------------
 
-fn dedup_list_impl(input: CallbackInfoInput) -> HashMap<String, CallbackCustomDataReturning> {
+/// Decodes a base64 perceptual hash to its 64-bit value.
+///
+/// Returns `None` for anything that is not exactly 8 bytes (128-bit hashes,
+/// malformed rows); such digests simply never match, which is correct for this
+/// 64-bit-hash plugin.
+fn decode_u64(digest: &str) -> Option<u64> {
+    let bytes = decode_hash(digest)?;
+    if bytes.len() != 8 {
+        return None;
+    }
+    let mut arr = [0u8; 8];
+    arr.copy_from_slice(&bytes);
+    Some(u64::from_be_bytes(arr))
+}
+
+/// Bit range `[lo, hi)` of segment `seg` when the 64-bit hash is split into `k`
+/// segments. Boundaries use integer division, so the segments always cover
+/// `[0, 64)` exactly.
+fn seg_range(seg: usize, k: usize) -> (u32, u32) {
+    let lo = (seg * 64 / k) as u32;
+    let hi = ((seg + 1) * 64 / k) as u32;
+    (lo, hi)
+}
+
+/// Bit mask of `bits` low bits (`bits == 64` -> all ones, avoiding the
+/// `1 << 64` overflow).
+fn seg_mask(bits: u32) -> u64 {
+    if bits >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << bits) - 1
+    }
+}
+
+/// Bucket key for a segment value. Segment id lives in the high bits; for `k >=
+/// 2` a segment is at most 32 bits wide, so the two never overlap (a collision
+/// would only add a candidate that the hamming check later rejects).
+fn seg_key(seg: usize, val: u64) -> u64 {
+    ((seg as u64) << 56) | val
+}
+
+/// Digests that have at least one near-duplicate within `floor` bits.
+///
+/// Uses multi-index (pigeonhole) hashing instead of an all-pairs scan: split
+/// each 64-bit hash into `floor + 1` segments. Two hashes at hamming distance
+/// `<= floor` differ in at most `floor` segments, so at least one segment is
+/// identical — candidates are drawn from the matching segment buckets and then
+/// verified with a cheap `u64` XOR. This turns the old O(N^2) (with a base64
+/// decode per pair) into roughly O(N * segments) and, with early exit on the
+/// first match, is fast even over millions of digests.
+///
+/// The result keeps `map.keys()` order so paging stays stable between requests.
+fn listed_digests(map: &DigestMap, floor: u32, different: &HashSet<String>) -> Vec<String> {
+    let keys: Vec<&String> = map.keys().collect();
+    let n = keys.len();
+    if n < 2 {
+        return Vec::new();
+    }
+    let decoded: Vec<Option<u64>> = keys.iter().map(|k| decode_u64(k)).collect();
+
+    // floor < HASH_BITS here (the all-bits case is handled by the caller).
+    let k = floor as usize + 1;
+
+    // (bucket key, digest index) for every (digest, segment), sorted by key so a
+    // query can binary-search its bucket range.
+    let mut entries: Vec<(u64, u32)> = Vec::with_capacity(n * k);
+    for (i, h) in decoded.iter().enumerate() {
+        let Some(h) = *h else { continue };
+        for seg in 0..k {
+            let (lo, hi) = seg_range(seg, k);
+            let val = (h >> lo) & seg_mask(hi - lo);
+            entries.push((seg_key(seg, val), i as u32));
+        }
+    }
+    entries.sort_unstable();
+
+    // Generation-stamped dedup so a digest reached from several segments is only
+    // verified once per query.
+    let mut seen = vec![0u32; n];
+    let mut generation = 0u32;
+    let mut listed = Vec::new();
+
+    for i in 0..n {
+        let Some(hi) = decoded[i] else { continue };
+        generation = generation.wrapping_add(1);
+        let mut found = false;
+        'segs: for seg in 0..k {
+            let (lo, hi_) = seg_range(seg, k);
+            let val = (hi >> lo) & seg_mask(hi_ - lo);
+            let key = seg_key(seg, val);
+            let start = entries.partition_point(|&(kk, _)| kk < key);
+            let end = entries.partition_point(|&(kk, _)| kk <= key);
+            for &(_, j) in &entries[start..end] {
+                let j = j as usize;
+                if j == i || seen[j] == generation {
+                    continue;
+                }
+                seen[j] = generation;
+                let Some(hj) = decoded[j] else { continue };
+                if (hi ^ hj).count_ones() <= floor
+                    && !different.contains(&pair_key(&keys[i], &keys[j]))
+                {
+                    found = true;
+                    break 'segs;
+                }
+            }
+        }
+        if found {
+            listed.push(keys[i].clone());
+        }
+    }
+    listed
+}
+
+/// Builds the `total` / `digests` / `file_ids` answer for a page of `listed`.
+fn page_answer(
+    map: &DigestMap,
+    listed: &[String],
+    offset: usize,
+    limit: usize,
+) -> HashMap<String, CallbackCustomDataReturning> {
     let mut out = HashMap::new();
+    out.insert(
+        "total".into(),
+        CallbackCustomDataReturning::U64(listed.len() as u64),
+    );
+    let page: Vec<String> = listed.iter().skip(offset).take(limit).cloned().collect();
+    let file_ids: Vec<String> = page
+        .iter()
+        .map(|d| {
+            map.get(d)
+                .and_then(|files| files.iter().next())
+                .map(|id| id.to_string())
+                .unwrap_or_default()
+        })
+        .collect();
+    out.insert("digests".into(), CallbackCustomDataReturning::VString(page));
+    out.insert(
+        "file_ids".into(),
+        CallbackCustomDataReturning::VString(file_ids),
+    );
+    out
+}
+
+/// The computed "has a near-duplicate" list, cached per floor. The cache is
+/// keyed by floor and validated against the number of "different" verdicts
+/// (which only grows), so paging through the list is instant and a new verdict
+/// correctly invalidates it.
+static LIST_CACHE: OnceLock<Mutex<HashMap<u32, (usize, Arc<Vec<String>>)>>> = OnceLock::new();
+
+fn dedup_list_impl(input: CallbackInfoInput) -> HashMap<String, CallbackCustomDataReturning> {
     if input.vers != CALLBACK_VERSION {
-        return out;
+        return HashMap::new();
     }
     let nums = u64s(&input);
     let offset = nums.first().copied().unwrap_or(0) as usize;
@@ -340,38 +490,90 @@ fn dedup_list_impl(input: CallbackInfoInput) -> HashMap<String, CallbackCustomDa
     let floor = fixed(nums.get(2).copied().unwrap_or(0));
 
     let map = index();
-    let different = different_pairs();
-    // A digest is listed when it has at least one other digest within the floor
-    // that the reviewer has not already marked "different".
-    let digests: Vec<String> = map
-        .keys()
-        .filter(|a| {
-            let a = a.as_str();
-            floor == HASH_BITS
-                || map.keys().any(|b| {
-                    a != b.as_str()
-                        && hamming(a, b).is_some_and(|d| d <= floor)
-                        && !different.contains(&pair_key(a, b))
-                })
-        })
-        .cloned()
-        .collect();
 
-    out.insert("total".into(), CallbackCustomDataReturning::U64(digests.len() as u64));
-    let page: Vec<String> = digests.into_iter().skip(offset).take(limit).collect();
-    let file_ids: Vec<String> = page
+    // A floor that covers every bit lists the whole index (the old
+    // `floor == HASH_BITS` short-circuit: nothing can be far enough apart).
+    if floor >= HASH_BITS {
+        let all: Vec<String> = map.keys().cloned().collect();
+        return page_answer(map, &all, offset, limit);
+    }
+
+    let different = different_pairs();
+    let version = different.len();
+
+    let cache = LIST_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cached = cache
+        .lock()
+        .unwrap()
+        .get(&floor)
+        .filter(|(v, _)| *v == version)
+        .map(|(_, arc)| arc.clone());
+    if let Some(arc) = cached {
+        return page_answer(map, &arc, offset, limit);
+    }
+
+    let listed = Arc::new(listed_digests(map, floor, &different));
+    cache.lock().unwrap().insert(floor, (version, listed.clone()));
+    page_answer(map, &listed, offset, limit)
+}
+
+/// Decoded `(digest, u64)` for every digest in the index, built once per
+/// process. Rank calls then do a cheap `u64` XOR per candidate instead of a
+/// fresh base64 decode (two allocations) per pair.
+fn decoded_index() -> &'static Vec<(String, u64)> {
+    static DECODED: OnceLock<Vec<(String, u64)>> = OnceLock::new();
+    DECODED.get_or_init(|| {
+        index()
+            .keys()
+            .filter_map(|d| decode_u64(d).map(|h| (d.clone(), h)))
+            .collect()
+    })
+}
+
+/// Neighbours of `digest_a` within `floor` bits, best (smallest distance) first.
+///
+/// Every digest is decoded once (see `decoded_index`); the distance is a cheap
+/// `u64` XOR + `count_ones`, so a rank is O(N) in the number of digests with no
+/// per-candidate allocation. Ties break by digest so the order is deterministic
+/// (the old stable sort over `HashMap` iteration order was not).
+fn ranked_neighbours(
+    digest_a: &str,
+    floor: u32,
+    different: &HashSet<String>,
+) -> Vec<(u32, String)> {
+    ranked_neighbours_from(decoded_index(), digest_a, floor, different)
+}
+
+/// Core of `ranked_neighbours` over a caller-supplied decoded index, so it can
+/// be tested without touching the process-wide `INDEX` (which needs the host).
+fn ranked_neighbours_from(
+    decoded: &[(String, u64)],
+    digest_a: &str,
+    floor: u32,
+    different: &HashSet<String>,
+) -> Vec<(u32, String)> {
+    let Some(h) = decode_u64(digest_a) else {
+        return Vec::new();
+    };
+    let mut scored: Vec<(u32, String)> = decoded
         .iter()
-        .map(|d| {
-            map.get(d)
-                .and_then(|files| files.iter().next())
-                .map(|id| id.to_string())
-                .unwrap_or_default()
+        .filter_map(|(b, hj)| {
+            if b == digest_a {
+                return None;
+            }
+            let d = (h ^ hj).count_ones();
+            (d <= floor && !different.contains(&pair_key(digest_a, b))).then(|| (d, b.clone()))
         })
         .collect();
-    out.insert("digests".into(), CallbackCustomDataReturning::VString(page));
-    out.insert("file_ids".into(), CallbackCustomDataReturning::VString(file_ids));
-    out
+    scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    scored
 }
+
+/// Cached ranked neighbours, keyed by `(digest, floor)` and validated against
+/// the number of "different" verdicts (which only grows), so paging/repeated
+/// ranks are instant and a new verdict invalidates the entry.
+static RANK_CACHE: OnceLock<Mutex<HashMap<(String, u32), (usize, Arc<Vec<(u32, String)>>)>>> =
+    OnceLock::new();
 
 fn dedup_rank_impl(input: CallbackInfoInput) -> HashMap<String, CallbackCustomDataReturning> {
     let mut out = HashMap::new();
@@ -392,17 +594,24 @@ fn dedup_rank_impl(input: CallbackInfoInput) -> HashMap<String, CallbackCustomDa
 
     let map = index();
     let different = different_pairs();
-    let mut scored: Vec<(u32, String)> = map
-        .keys()
-        .filter_map(|b| {
-            if b == digest_a {
-                return None;
-            }
-            hamming(digest_a, b).map(|d| (d, b.clone()))
-        })
-        .filter(|(d, b)| *d <= floor && !different.contains(&pair_key(digest_a, b)))
-        .collect();
-    scored.sort_by_key(|(d, _)| *d);
+    let version = different.len();
+
+    let cache = RANK_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (digest_a.clone(), floor);
+    let cached = cache
+        .lock()
+        .unwrap()
+        .get(&key)
+        .filter(|(v, _)| *v == version)
+        .map(|(_, arc)| arc.clone());
+    let scored: Arc<Vec<(u32, String)>> = match cached {
+        Some(arc) => arc,
+        None => {
+            let arc = Arc::new(ranked_neighbours(digest_a, floor, &different));
+            cache.lock().unwrap().insert(key, (version, arc.clone()));
+            arc
+        }
+    };
 
     let digests: Vec<String> = scored.iter().take(limit).map(|(_, b)| b.clone()).collect();
     let scores: Vec<String> = scored
@@ -591,5 +800,215 @@ mod tests {
         assert_eq!(distance_floor(MIN_SCORE_SCALE), HASH_BITS);
         // 0.9 similarity -> ~6 bits
         assert_eq!(distance_floor(900_000), 6);
+    }
+
+    #[test]
+    fn listed_matches_naive() {
+        let enc = |v: u64| base64::engine::general_purpose::STANDARD.encode(v.to_be_bytes());
+        let mut map = DigestMap::new();
+        let vals = [
+            0u64,
+            1,
+            3,
+            0b1111,
+            1 << 40,
+            (1 << 40) | 1,
+            12345,
+            999_999,
+            42,
+            42 ^ 0b101,
+            u64::MAX,
+            u64::MAX ^ 1,
+        ];
+        for (i, v) in vals.iter().enumerate() {
+            map.insert(enc(*v), HashSet::from([i as u64 + 1]));
+        }
+        for floor in [1u32, 2, 6, 10, 20] {
+            let different = HashSet::new();
+            let fast: HashSet<String> = listed_digests(&map, floor, &different).into_iter().collect();
+
+            let keys: Vec<&String> = map.keys().collect();
+            let mut naive = HashSet::new();
+            for a in &keys {
+                if keys
+                    .iter()
+                    .any(|b| a != b && hamming(a, b).is_some_and(|d| d <= floor))
+                {
+                    naive.insert((*a).clone());
+                }
+            }
+            assert_eq!(fast, naive, "floor {floor}");
+        }
+    }
+
+    #[test]
+    fn listed_respects_different() {
+        let enc = |v: u64| base64::engine::general_purpose::STANDARD.encode(v.to_be_bytes());
+        let mut map = DigestMap::new();
+        let a = enc(0u64);
+        let b = enc(1u64); // hamming 1 from a
+        map.insert(a.clone(), HashSet::from([1]));
+        map.insert(b.clone(), HashSet::from([2]));
+
+        // Without a verdict both are listed (floor 6).
+        let both: HashSet<String> = listed_digests(&map, 6, &HashSet::new()).into_iter().collect();
+        assert!(both.contains(&a) && both.contains(&b));
+
+        // Marking the pair "different" drops both.
+        let different = HashSet::from([pair_key(&a, &b)]);
+        let none: Vec<String> = listed_digests(&map, 6, &different);
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn ranked_matches_naive() {
+        let enc = |v: u64| base64::engine::general_purpose::STANDARD.encode(v.to_be_bytes());
+        let vals = [
+            0u64,
+            1,
+            3,
+            0b1111,
+            1 << 40,
+            (1 << 40) | 1,
+            12345,
+            999_999,
+            42,
+            42 ^ 0b101,
+            u64::MAX,
+            u64::MAX ^ 1,
+        ];
+        let decoded: Vec<(String, u64)> = vals.iter().map(|v| (enc(*v), *v)).collect();
+        let a = vals[0];
+        for floor in [1u32, 2, 6, 10, 20, 64] {
+            let different = HashSet::new();
+            let fast = ranked_neighbours_from(&decoded, &enc(a), floor, &different);
+
+            let mut naive: Vec<(u32, String)> = vals
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != 0)
+                .map(|(_, v)| ((a ^ v).count_ones(), enc(*v)))
+                .filter(|(d, _)| *d <= floor)
+                .collect();
+            naive.sort_by(|x, y| x.0.cmp(&y.0).then_with(|| x.1.cmp(&y.1)));
+            assert_eq!(fast, naive, "floor {floor}");
+        }
+    }
+
+    #[test]
+    fn ranked_respects_different() {
+        let enc = |v: u64| base64::engine::general_purpose::STANDARD.encode(v.to_be_bytes());
+        let a = enc(0u64);
+        let b = enc(1u64); // hamming 1 from a
+        let decoded = vec![(a.clone(), 0u64), (b.clone(), 1u64)];
+
+        let both = ranked_neighbours_from(&decoded, &a, 6, &HashSet::new());
+        assert_eq!(both, vec![(1u32, b.clone())]);
+
+        let different = HashSet::from([pair_key(&a, &b)]);
+        let none = ranked_neighbours_from(&decoded, &a, 6, &different);
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn ranked_orders_by_distance() {
+        let enc = |v: u64| base64::engine::general_purpose::STANDARD.encode(v.to_be_bytes());
+        let a = 0u64;
+        let decoded = vec![
+            (enc(a), a),
+            (enc(0b1111), 0b1111), // distance 4
+            (enc(1), 1),           // distance 1
+            (enc(0b11), 0b11),     // distance 2
+        ];
+        let ranked = ranked_neighbours_from(&decoded, &enc(a), 10, &HashSet::new());
+        let dists: Vec<u32> = ranked.iter().map(|(d, _)| *d).collect();
+        assert_eq!(dists, vec![1, 2, 4]);
+    }
+
+    /// Pre-change rank: decode `digest_a` and every candidate with a fresh
+    /// base64 decode per pair (two allocations each), no cache. Kept only so
+    /// the bench can time the old shape against the new one.
+    fn legacy_ranked_neighbours(
+        map: &DigestMap,
+        digest_a: &str,
+        floor: u32,
+        different: &HashSet<String>,
+    ) -> Vec<(u32, String)> {
+        let mut scored: Vec<(u32, String)> = map
+            .keys()
+            .filter_map(|b| {
+                if b == digest_a {
+                    return None;
+                }
+                hamming(digest_a, b).map(|d| (d, b.clone()))
+            })
+            .filter(|(d, b)| *d <= floor && !different.contains(&pair_key(digest_a, b)))
+            .collect();
+        scored.sort_by_key(|(d, _)| *d);
+        scored
+    }
+
+    /// Perf guard (run with `--ignored --nocapture`, release for real numbers):
+    /// times the old per-pair-decode rank against the new decode-once rank over
+    /// 200k digests and asserts they return the same neighbour set.
+    #[test]
+    #[ignore]
+    fn bench_rank_scale() {
+        use std::time::Instant;
+        let n = 200_000usize;
+        let decoded: Vec<(String, u64)> = (0..n as u64)
+            .map(|i| {
+                let v = i.wrapping_mul(0x9E37_79B9_7F4A_7C15) & 0x0000_FFFF_FFFF_FFFF;
+                (
+                    base64::engine::general_purpose::STANDARD.encode(v.to_be_bytes()),
+                    v,
+                )
+            })
+            .collect();
+        let map: DigestMap = decoded
+            .iter()
+            .map(|(d, _)| (d.clone(), HashSet::from([1u64])))
+            .collect();
+        let target = decoded[0].0.clone();
+        let different = HashSet::new();
+
+        let t = Instant::now();
+        let old = legacy_ranked_neighbours(&map, &target, 6, &different);
+        let old_e = t.elapsed();
+
+        let t = Instant::now();
+        let new = ranked_neighbours_from(&decoded, &target, 6, &different);
+        let new_e = t.elapsed();
+
+        // Same neighbour set (order may differ on distance ties).
+        let old_set: HashSet<(u32, String)> = old.iter().cloned().collect();
+        let new_set: HashSet<(u32, String)> = new.iter().cloned().collect();
+        assert_eq!(old_set, new_set, "old and new rank must agree");
+
+        println!(
+            "rank over {n} digests: OLD (per-pair decode) {old_e:?} | NEW (decode-once) {new_e:?} | {:.1}×",
+            old_e.as_secs_f64() / new_e.as_secs_f64().max(1e-9)
+        );
+    }
+
+    /// Scale/perf guard for the multi-index list build. Debug builds are far
+    /// slower than release, so this uses a modest N and a loose bound; the
+    /// printed throughput is the real signal.
+    #[test]
+    #[ignore]
+    fn bench_listed_scale() {
+        use std::time::Instant;
+        let n = 10_000usize;
+        let mut map = DigestMap::new();
+        for i in 0..n as u64 {
+            let v = i.wrapping_mul(0x9E37_79B9_7F4A_7C15) & 0x0000_FFFF_FFFF_FFFF;
+            let d = base64::engine::general_purpose::STANDARD.encode(v.to_be_bytes());
+            map.insert(d, HashSet::from([i + 1]));
+        }
+        let start = Instant::now();
+        let listed = listed_digests(&map, 6, &HashSet::new());
+        let elapsed = start.elapsed();
+        println!("listed_digests over {n} digests: {elapsed:?} ({} listed)", listed.len());
+        assert!(elapsed.as_secs() < 60, "listed took too long: {elapsed:?}");
     }
 }

@@ -667,3 +667,112 @@ async fn file_delete_removes_row_hashes_and_relationships() {
     let (deleted, _) = db.file_delete(&conn, 999_999, false).await.unwrap();
     assert!(!deleted, "an unknown id must report not-deleted");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn file_hashes_get_all_returns_every_algorithm_row() {
+    let (db, _temp_dir) = new_test_db_owned().await;
+    let conn = db.connect().unwrap();
+
+    let sha = "A".repeat(128);
+    let files = db
+        .file_add_bulk(&conn, &[test_file(&sha, None)])
+        .await
+        .unwrap();
+    let id = sorted_ids(&files)[0];
+
+    // `file_add_bulk` records the SHA-512 row; add a second algorithm by hand.
+    db.file_hashes_add_bulk(&conn, &[(id, "MD5", "0123456789abcdef0123456789abcdef")])
+        .await
+        .unwrap();
+
+    let mut rows = db.file_hashes_get_all(&conn).await.unwrap();
+    rows.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
+
+    // Exactly the two algorithms for the one file, each with the right digest.
+    assert_eq!(rows.len(), 2, "one row per (file, algorithm)");
+    assert!(rows.iter().any(|(fid, alg, dig)| {
+        *fid == id && alg == "SHA512" && dig == &sha.to_uppercase()
+    }));
+    assert!(rows.iter().any(|(fid, alg, dig)| {
+        *fid == id && alg == "MD5" && dig == "0123456789abcdef0123456789abcdef"
+    }));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn file_get_physical_path_bulk_matches_single_file() {
+    let (db, _temp_dir) = new_test_db_owned().await;
+    let conn = db.connect().unwrap();
+
+    // A real on-disk file under the storage base, addressed by its hash.
+    let base = tempfile::tempdir().unwrap();
+    db.file_storage_location_set(&conn, &base.path().to_string_lossy())
+        .await
+        .unwrap();
+
+    let sha = "B".repeat(128);
+    let leaf = base
+        .path()
+        .join(&sha[0..2])
+        .join(&sha[2..4])
+        .join(&sha[4..6]);
+    std::fs::create_dir_all(&leaf).unwrap();
+    std::fs::write(leaf.join(format!("{sha}.jpg")), b"bytes").unwrap();
+
+    let files = db
+        .file_add_bulk(&conn, &[test_file(&sha, None)])
+        .await
+        .unwrap();
+    let id = sorted_ids(&files)[0];
+
+    let single = db.file_get_physical_path(&conn, id).await.unwrap();
+    assert!(single.is_some(), "the on-disk file must be resolvable");
+
+    let bulk = db
+        .file_get_physical_path_bulk(&conn, &[id, 999_999])
+        .await
+        .unwrap();
+    // Present for the real id, absent for the unknown one, and identical to the
+    // single-file resolver.
+    assert_eq!(bulk.len(), 1, "only the resolvable id is returned");
+    assert_eq!(bulk[0].0, id);
+    assert_eq!(Some(&bulk[0].1), single.as_ref());
+
+    // Empty input is empty output (no panic, no DB work).
+    assert!(db
+        .file_get_physical_path_bulk(&conn, &[])
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn file_ids_get_size_bytes_null_returns_only_unsized_rows() {
+    let (db, _temp_dir) = new_test_db_owned().await;
+    let conn = db.connect().unwrap();
+
+    // One sized row and two unsized rows; the partial index
+    // `idx_file_size_null` must make the NULL scan return exactly the unsized two.
+    let files = db
+        .file_add_bulk(
+            &conn,
+            &[
+                test_file(&"C".repeat(128), Some(123)),
+                test_file(&"D".repeat(128), None),
+                test_file(&"E".repeat(128), None),
+            ],
+        )
+        .await
+        .unwrap();
+
+    let mut expected = HashSet::new();
+    for file in &files {
+        let id = file.id.unwrap();
+        if db.file_get(&conn, &id).await.unwrap().size_bytes.is_none() {
+            expected.insert(id);
+        }
+    }
+
+    let null = db.file_ids_get_size_bytes_null(&conn).await.unwrap();
+    assert_eq!(null, expected);
+    assert_eq!(null.len(), 2, "only the two unsized rows are NULL");
+}

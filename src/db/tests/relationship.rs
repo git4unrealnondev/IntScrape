@@ -4,11 +4,12 @@
 //! implementation; `use super::*` here is the `relationship` module itself.
 
 use super::*;
-use shared_types::{FileInternal, GenericNamespaceObj, Tag};
+use shared_types::{FileInternal, GenericNamespaceObj, Tag, TagParents};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use crate::db::TagDb;
+use std::time::Instant;
 
 async fn new_test_db() -> Arc<TursoDatabase> {
     let temp_dir = tempfile::tempdir().unwrap();
@@ -697,5 +698,297 @@ async fn tag_id(db: &TursoDatabase, conn: &Connection, name: &str, namespace: &s
         .next()
         .unwrap()
         .id as u64
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relationship_get_file_id_bulk_matches_per_tag() {
+    let db = new_test_db().await;
+    let conn = db.connect().unwrap();
+
+    let file_ids = seed_files(&db, &conn, 4).await;
+    let t1 = tag_id(&db, &conn, "t1", "ns").await;
+    let t2 = tag_id(&db, &conn, "t2", "ns").await;
+
+    // t1 -> files 0,1 ; t2 -> files 2,3.
+    let rels: HashSet<(u64, u64)> = HashSet::from([
+        (file_ids[0], t1),
+        (file_ids[1], t1),
+        (file_ids[2], t2),
+        (file_ids[3], t2),
+    ]);
+    let deltas = db.relationships_bulk_add(&conn, &rels).await.unwrap();
+    db.tag_counts_apply(&deltas, &HashMap::new())
+        .await
+        .unwrap();
+
+    let bulk = db
+        .relationship_get_file_id_bulk(&conn, &[t1, t2, 999_999])
+        .await
+        .unwrap();
+
+    let single1 = db.relationship_get_file_id(&conn, t1).await.unwrap();
+    let single2 = db.relationship_get_file_id(&conn, t2).await.unwrap();
+    assert_eq!(bulk.get(&t1), Some(&single1), "bulk must match single for t1");
+    assert_eq!(bulk.get(&t2), Some(&single2), "bulk must match single for t2");
+    assert!(!bulk.contains_key(&999_999), "a tag with no rows is absent");
+    assert_eq!(single1.len(), 2);
+    assert_eq!(single2.len(), 2);
+}
+
+fn tag_set(ns: &str, n: u64) -> HashSet<Tag> {
+    (0..n)
+        .map(|i| Tag {
+            name: format!("t{i}"),
+            namespace: GenericNamespaceObj {
+                name: ns.into(),
+                description: None,
+            },
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relationship_get_parent_file_id_unions_tag_and_parents() {
+    let db = new_test_db().await;
+    let conn = db.connect().unwrap();
+
+    let file_ids = seed_files(&db, &conn, 6).await;
+    let col = tag_id(&db, &conn, "col", "struct").await;
+    let p1 = tag_id(&db, &conn, "p1", "people").await;
+    let p2 = tag_id(&db, &conn, "p2", "people").await;
+
+    // Files carrying the structural tag itself, plus files carrying each parent.
+    let rels: HashSet<(u64, u64)> = HashSet::from([
+        (file_ids[0], col),
+        (file_ids[1], col),
+        (file_ids[2], p1),
+        (file_ids[3], p1),
+        (file_ids[4], p2),
+        // file_ids[5] carries nothing and must be excluded.
+    ]);
+    let deltas = db.relationships_bulk_add(&conn, &rels).await.unwrap();
+    db.tag_counts_apply(&deltas, &HashMap::new())
+        .await
+        .unwrap();
+
+    // `col` declares p1 and p2 as parents.
+    db.parents_bulk_add(
+        &conn,
+        &[
+            TagParents {
+                tag_id: col,
+                relate_tag_id: p1,
+                limit_to: None,
+            },
+            TagParents {
+                tag_id: col,
+                relate_tag_id: p2,
+                limit_to: None,
+            },
+        ],
+    )
+    .await
+    .unwrap();
+
+    let got = db.relationship_get_parent_file_id(&conn, col).await.unwrap();
+    let expected: HashSet<u64> = [
+        file_ids[0],
+        file_ids[1],
+        file_ids[2],
+        file_ids[3],
+        file_ids[4],
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(got, expected);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn file_id_get_namespace_id_unions_all_namespace_tags() {
+    let db = new_test_db().await;
+    let conn = db.connect().unwrap();
+
+    let file_ids = seed_files(&db, &conn, 6).await;
+    let t0 = tag_id(&db, &conn, "t0", "big").await;
+    let t1 = tag_id(&db, &conn, "t1", "big").await;
+    let other = tag_id(&db, &conn, "other", "small").await;
+
+    let rels: HashSet<(u64, u64)> = HashSet::from([
+        (file_ids[0], t0),
+        (file_ids[1], t0),
+        (file_ids[2], t1),
+        (file_ids[3], other), // other namespace: excluded
+        // file_ids[4], file_ids[5]: nothing
+    ]);
+    let deltas = db.relationships_bulk_add(&conn, &rels).await.unwrap();
+    db.tag_counts_apply(&deltas, &HashMap::new())
+        .await
+        .unwrap();
+
+    let ns_id = db.namespace_get_or_create_sql(&conn, "big", None).await.unwrap();
+    let got = db.file_id_get_namespace_id(&conn, ns_id).await.unwrap();
+    let expected: HashSet<u64> = [file_ids[0], file_ids[1], file_ids[2]].into_iter().collect();
+    assert_eq!(got, expected);
+}
+
+/// Scale/perf guard (run with `--ignored --nocapture`) for the two large-set
+/// paths the rewrites target: a namespace with a very large number of tags, and
+/// a structural tag with a very large number of parents. Knobs: NS_TAGS
+/// (default 5000), NS_FILES (20000), PARENTS (2000).
+#[test]
+#[ignore = "manual benchmark: large namespace / many-parents set"]
+fn bench_large_namespace_and_parents() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let db = new_test_db().await;
+        let conn = db.connect().unwrap();
+
+        let ns_tags = rel_env("NS_TAGS", 5000);
+        let ns_files = rel_env("NS_FILES", 20000);
+        let parents = rel_env("PARENTS", 2000);
+
+        // Large namespace: `ns_tags` tags, `ns_files` files each carrying one.
+        let tag_ids: Vec<u64> = db
+            .tag_add_bulk(&conn, &tag_set("big", ns_tags))
+            .await
+            .unwrap()
+            .iter()
+            .map(|t| t.id as u64)
+            .collect();
+        let file_ids = seed_files(&db, &conn, ns_files).await;
+        let rels: HashSet<(u64, u64)> = (0..ns_files as usize)
+            .map(|i| (file_ids[i], tag_ids[i % tag_ids.len()]))
+            .collect();
+        let deltas = db.relationships_bulk_add(&conn, &rels).await.unwrap();
+        db.tag_counts_apply(&deltas, &HashMap::new())
+            .await
+            .unwrap();
+        let ns_id = db
+            .namespace_get_or_create_sql(&conn, "big", None)
+            .await
+            .unwrap();
+
+        // OLD: single `DISTINCT ... IN (subquery)` (sorter + planner-dependent IN).
+        let t = Instant::now();
+        let mut old_ns: HashSet<u64> = HashSet::new();
+        {
+            let mut rows = conn
+                .query(
+                    "SELECT DISTINCT file_id FROM Relationship
+                     WHERE tag_id IN (SELECT id FROM Tags WHERE namespace = ?1);",
+                    (ns_id as i64,),
+                )
+                .await
+                .unwrap();
+            while let Some(row) = rows.next().await.unwrap() {
+                old_ns.insert(row.get::<u64>(0).unwrap());
+            }
+        }
+        let old_ns_e = t.elapsed();
+
+        let t = Instant::now();
+        let new_ns = db.file_id_get_namespace_id(&conn, ns_id).await.unwrap();
+        let new_ns_e = t.elapsed();
+
+        assert_eq!(old_ns, new_ns, "old and new namespace walk must agree");
+        assert_eq!(new_ns.len() as u64, ns_files);
+        println!(
+            "file_id_get_namespace_id ({ns_tags} tags, {ns_files} files): OLD {old_ns_e:?} | NEW {new_ns_e:?} | {:.1}×",
+            old_ns_e.as_secs_f64() / new_ns_e.as_secs_f64().max(1e-9)
+        );
+        assert!(new_ns_e.as_secs() < 30, "namespace file-id walk too slow: {new_ns_e:?}");
+
+        // Many parents: one structural tag with `parents` parent tags, each with
+        // a file.
+        let col = tag_id(&db, &conn, "col", "struct").await;
+        let parent_ids: Vec<u64> = db
+            .tag_add_bulk(&conn, &tag_set("people", parents))
+            .await
+            .unwrap()
+            .iter()
+            .map(|t| t.id as u64)
+            .collect();
+        let pfiles = seed_files(&db, &conn, parents).await;
+        let prels: HashSet<(u64, u64)> = (0..parents as usize)
+            .map(|i| (pfiles[i], parent_ids[i]))
+            .collect();
+        let pd = db.relationships_bulk_add(&conn, &prels).await.unwrap();
+        db.tag_counts_apply(&pd, &HashMap::new()).await.unwrap();
+        let prows: Vec<TagParents> = parent_ids
+            .iter()
+            .map(|pid| TagParents {
+                tag_id: col,
+                relate_tag_id: *pid,
+                limit_to: None,
+            })
+            .collect();
+        db.parents_bulk_add(&conn, &prows).await.unwrap();
+
+        // OLD: single `DISTINCT ... OR tag_id IN (subquery)`.
+        let t = Instant::now();
+        let mut old_p: HashSet<u64> = HashSet::new();
+        {
+            let mut rows = conn
+                .query(
+                    "SELECT DISTINCT file_id FROM Relationship
+                     WHERE tag_id = ?1
+                        OR tag_id IN (SELECT relate_tag_id FROM Parents WHERE tag_id = ?1);",
+                    (col as i64,),
+                )
+                .await
+                .unwrap();
+            while let Some(row) = rows.next().await.unwrap() {
+                old_p.insert(row.get::<u64>(0).unwrap());
+            }
+        }
+        let old_p_e = t.elapsed();
+
+        let t = Instant::now();
+        let new_p = db.relationship_get_parent_file_id(&conn, col).await.unwrap();
+        let new_p_e = t.elapsed();
+
+        assert_eq!(old_p, new_p, "old and new parent walk must agree");
+        assert_eq!(new_p.len() as u64, parents);
+        println!(
+            "relationship_get_parent_file_id ({parents} parents): OLD {old_p_e:?} | NEW {new_p_e:?} | {:.1}×",
+            old_p_e.as_secs_f64() / new_p_e.as_secs_f64().max(1e-9)
+        );
+        assert!(new_p_e.as_secs() < 30, "parent file-id walk too slow: {new_p_e:?}");
+    });
+}
+
+/// The per-job `SkipIf::ParentsRelateLimitto` probe must be a covering
+/// 2-column seek on `idx_parents_rel_lim`, not a scan of the `Parents`
+/// posting list. Deterministic (plan-based), so it can't flake on timing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn parent_relate_limit_exists_plan_uses_rel_lim_index() {
+    let db = new_test_db().await;
+    let conn = db.connect().unwrap();
+
+    let sql = "SELECT 1 FROM Parents WHERE relate_tag_id = ?1 AND limit_to = ?2 LIMIT 1";
+    let mut rows = conn
+        .query(
+            &format!("EXPLAIN QUERY PLAN {sql}"),
+            turso::params_from_iter(vec![
+                turso::Value::from(1i64),
+                turso::Value::from(2i64),
+            ]),
+        )
+        .await
+        .unwrap();
+    let mut steps = Vec::new();
+    while let Some(row) = rows.next().await.unwrap() {
+        steps.push(row.get::<String>(3).unwrap());
+    }
+    let joined = steps.join(" | ");
+    println!("parent_relate_limit plan: {joined}");
+    assert!(
+        joined.contains("idx_parents_rel_lim"),
+        "expected idx_parents_rel_lim in plan, got: {joined}"
+    );
+    assert!(
+        !joined.contains("SCAN parents"),
+        "the probe must not scan the Parents table: {joined}"
+    );
 }
 

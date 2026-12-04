@@ -18,11 +18,40 @@ DROP TABLE IF EXISTS Tags_Popular;
         )
         .await?;
 
-        self.table_create_parents_v1(conn).await?;
+        // Create the v1 Parents table with ONLY its rowid PK. The two indexes
+        // are built after the copy below (bulk load, then index) — maintaining
+        // them per row during the copy was the dominant cost. The PK/rowid and
+        // CHECK stay so the copy is validated.
+        conn.execute_batch(
+            "CREATE TABLE Parents (
+                id INTEGER PRIMARY KEY,
+                tag_id INTEGER NOT NULL,
+                relate_tag_id INTEGER NOT NULL,
+                limit_to INTEGER,
 
-        conn.execute_batch("INSERT INTO Parents (tag_id, relate_tag_id, limit_to) SELECT tag_id, relate_tag_id, limit_to FROM Parents_old;
-DROP TABLE Parents_old;
-").await?;
+                FOREIGN KEY (tag_id) REFERENCES Tags(id) ON DELETE CASCADE ON UPDATE CASCADE,
+                FOREIGN KEY (relate_tag_id) REFERENCES Tags(id) ON DELETE CASCADE ON UPDATE CASCADE,
+                FOREIGN KEY (limit_to) REFERENCES Tags(id) ON DELETE SET NULL ON UPDATE CASCADE,
+
+                CHECK (tag_id != relate_tag_id)
+            );",
+        )
+        .await?;
+
+        conn.execute_batch(
+            "INSERT INTO Parents (tag_id, relate_tag_id, limit_to)
+             SELECT tag_id, relate_tag_id, limit_to FROM Parents_old;
+             DROP TABLE Parents_old;",
+        )
+        .await?;
+
+        // Copy done: build the v1 indexes in one shot each.
+        conn.execute_batch(
+            "CREATE INDEX idx_parents_rel ON Parents (relate_tag_id);
+             CREATE UNIQUE INDEX idx_unique_parents_null_safe
+                 ON Parents (tag_id, relate_tag_id, IFNULL(limit_to, -1));",
+        )
+        .await?;
 
         self.table_create_tags_popular_v1(conn).await?;
 
@@ -175,16 +204,33 @@ DROP TABLE Parents_old;
         // it follows the renamed table, and `table_create_parents_v2`
         // recreates it under the same name, which would collide
         // ("index already exists") on any database that still carries it.
+        // `idx_parents_rel_lim` is in the same boat: v2 recreates it too.
         conn.execute_batch(
             "ALTER TABLE Parents RENAME TO Parents_old;
              DROP INDEX IF EXISTS idx_parents_rel;
+             DROP INDEX IF EXISTS idx_parents_rel_lim;
              DROP INDEX IF EXISTS idx_unique_parents_null_safe;
              DROP INDEX IF EXISTS idx_unique_parents;
              DROP INDEX IF EXISTS idx_parents_lim;",
         )
         .await?;
 
-        self.table_create_parents_v2(conn).await?;
+        // Create the v2 Parents table with ONLY its rowid PK. The three indexes
+        // are built after the copy below (bulk load, then index).
+        conn.execute_batch(
+            "CREATE TABLE Parents (
+                id INTEGER PRIMARY KEY,
+                tag_id INTEGER NOT NULL,
+                relate_tag_id INTEGER NOT NULL,
+                limit_to INTEGER NOT NULL DEFAULT -1,
+
+                FOREIGN KEY (tag_id) REFERENCES Tags(id) ON DELETE CASCADE ON UPDATE CASCADE,
+                FOREIGN KEY (relate_tag_id) REFERENCES Tags(id) ON DELETE CASCADE ON UPDATE CASCADE,
+
+                CHECK (tag_id != relate_tag_id)
+            );",
+        )
+        .await?;
 
         conn.execute_batch(
             "INSERT INTO Parents (tag_id, relate_tag_id, limit_to)
@@ -193,6 +239,14 @@ DROP TABLE Parents_old;
              GROUP BY tag_id, relate_tag_id, IFNULL(limit_to, -1);
 
              DROP TABLE Parents_old;",
+        )
+        .await?;
+
+        // Copy done: build the v2 indexes in one shot each.
+        conn.execute_batch(
+            "CREATE INDEX idx_parents_rel ON Parents (relate_tag_id, tag_id, limit_to);
+             CREATE INDEX idx_parents_lim ON Parents (limit_to, tag_id, relate_tag_id);
+             CREATE UNIQUE INDEX idx_unique_parents ON Parents (tag_id, relate_tag_id, limit_to);",
         )
         .await?;
 
@@ -373,7 +427,21 @@ DROP TABLE Parents_old;
              from the per-namespace partitions."
         );
 
-        self.table_create_relationship(conn).await;
+        // Create the flat table with ONLY its primary key. The two secondary
+        // indexes are built after the backfill below: maintaining them on every
+        // copied row (random-order inserts into three B-trees) was the dominant
+        // cost of this one-time migration. The PK stays so `INSERT OR IGNORE`
+        // still dedupes and a restart mid-copy is a no-op.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS Relationship (
+                file_id INTEGER NOT NULL,
+                tag_id INTEGER NOT NULL,
+                namespace INTEGER NOT NULL,
+
+                PRIMARY KEY (tag_id, file_id)
+            );",
+        )
+        .await?;
 
         // Every legacy partition, in id order. The namespace id is the suffix
         // of the table name, which is also the namespace the rows belong to:
@@ -429,6 +497,17 @@ DROP TABLE Parents_old;
                 "Migration 14->15: backfilled {copied} rows from {table} into Relationship."
             );
         }
+
+        // Backfill done: build the two secondary indexes in one shot each.
+        // Bulk-loading into an unindexed table then building the indexes is far
+        // cheaper than maintaining them per row during the copy.
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_relationship_file_tag
+                ON Relationship (file_id, tag_id);
+             CREATE INDEX IF NOT EXISTS idx_relationship_namespace
+                ON Relationship (namespace, tag_id, file_id);",
+        )
+        .await?;
 
         // The rollout defaults: write only the flat table, read from it. The
         // legacy partitions stay in the schema and are still backfilled above,
@@ -565,6 +644,73 @@ DROP TABLE Parents_old;
                 name: "SYSTEM_VERSION".to_string(),
                 description: None,
                 num: Some(17),
+                param: None,
+            },
+        )
+        .await?;
+
+        Ok(())
+    }
+
+    /// Updates the db from version 17 to 18.
+    ///
+    /// Adds the partial index `idx_file_size_null ON File(id) WHERE size_bytes IS
+    /// NULL`. The `size_bytes IS NULL` walks (`file_ids_get_size_bytes_null`,
+    /// `update_missing_file_sizes`) otherwise full-scan `File`; the partial index
+    /// turns them into an index range scan that only covers the not-yet-sized
+    /// rows (a small, shrinking subset at scale). Idempotent (`IF NOT EXISTS`).
+    pub(in crate::db) async fn update_db_17_to_18(&self, conn: &Connection) -> Result<()> {
+        log::info!(
+            "Migration 17->18: adding partial index idx_file_size_null on \
+             File(id) WHERE size_bytes IS NULL."
+        );
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_file_size_null \
+             ON File(id) WHERE size_bytes IS NULL;",
+            (),
+        )
+        .await?;
+
+        self.setting_set(
+            conn,
+            shared_types::DbSettingsObj {
+                name: "SYSTEM_VERSION".to_string(),
+                description: None,
+                num: Some(18),
+                param: None,
+            },
+        )
+        .await?;
+
+        Ok(())
+    }
+
+    /// Updates the db from version 18 to 19.
+    ///
+    /// Adds the covering index `idx_parents_rel_lim ON Parents(relate_tag_id,
+    /// limit_to)`. `parent_relate_limit_exists` (`WHERE relate_tag_id = ? AND
+    /// limit_to = ?`, the per-job `SkipIf::ParentsRelateLimitto` check) had no
+    /// 2-column seek: `idx_parents_rel(relate_tag_id, tag_id, limit_to)` leaves
+    /// `tag_id` unconstrained between the pinned columns and scans the posting
+    /// list. Idempotent (`IF NOT EXISTS`).
+    pub(in crate::db) async fn update_db_18_to_19(&self, conn: &Connection) -> Result<()> {
+        log::info!(
+            "Migration 18->19: adding covering index idx_parents_rel_lim on \
+             Parents(relate_tag_id, limit_to)."
+        );
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_parents_rel_lim \
+             ON Parents(relate_tag_id, limit_to);",
+            (),
+        )
+        .await?;
+
+        self.setting_set(
+            conn,
+            shared_types::DbSettingsObj {
+                name: "SYSTEM_VERSION".to_string(),
+                description: None,
+                num: Some(19),
                 param: None,
             },
         )
