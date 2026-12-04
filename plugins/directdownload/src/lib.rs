@@ -75,11 +75,21 @@ fn get_plugin_info_impl() -> Vec<Plugin> {
     }]
 }
 
+/// Decodes the HTML entities a url copied out of markup carries (`&amp;`,
+/// `&#38;`, `&#x26;`). Left as-is the query is parsed as a param named
+/// `amp;st`, which breaks the link.
+fn clean_url(raw: &str) -> String {
+    raw.trim()
+        .replace("&amp;", "&")
+        .replace("&#38;", "&")
+        .replace("&#x26;", "&")
+}
+
 /// Only reacts to file-shaped urls: a path is required, its final segment must
 /// carry a plausible file extension, and trailing punctuation (a `"` `)` or `>`
 /// closing the url inside text) gets trimmed first.
 fn file_like(matched: &str) -> Option<String> {
-    let mut url = matched.trim().to_string();
+    let mut url = clean_url(matched);
     if url.starts_with("//") {
         url = format!("https:{url}");
     }
@@ -327,16 +337,20 @@ pub fn parser_call_impl(
     source_url: &str,
     _scraperdata: &ScraperDataReturn,
 ) -> Vec<ScraperReturn> {
+    // Jobs persisted before this plugin learned to decode entities (or queued
+    // from an old tag) still carry `&amp;`; clean it here so the download
+    // pipeline requests a valid url regardless of how the job was created.
+    let source_url = clean_url(source_url);
     if source_url.is_empty() {
         return vec![ScraperReturn::Nothing];
     }
 
     let source_tag = Tag {
-        name: source_url.to_string(),
+        name: source_url.clone(),
         namespace: ns_source_url(),
     };
     let file = FileObject {
-        source: Some(FileSource::Url(source_url.to_string())),
+        source: Some(FileSource::Url(source_url)),
         hash: vec![],
         tag_list: vec![FileTagAction {
             operation: TagOperation::Add,
@@ -389,6 +403,19 @@ mod tests {
         assert_eq!(file_like("https://x.y/a/b.cdefghijk"), None);
         assert_eq!(file_like("https://x.y/a/.png"), None);
         assert_eq!(file_like("plain text"), None);
+    }
+
+    #[test]
+    fn html_entities_are_decoded() {
+        // A url copied out of markup carries `&amp;`; it must be decoded so the
+        // query is not parsed as a param named `amp;st`.
+        assert_eq!(
+            file_like("https://www.dropbox.com/scl/fi/x/0000-Zooble.png?rlkey=k&amp;st=s&amp;dl=0"),
+            Some(
+                "https://www.dropbox.com/scl/fi/x/0000-Zooble.png?rlkey=k&st=s&dl=0".to_string()
+            )
+        );
+        assert_eq!(clean_url("  https://h/t.png?x=1&amp;y=2  "), "https://h/t.png?x=1&y=2");
     }
 
     #[test]
