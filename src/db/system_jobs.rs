@@ -59,6 +59,21 @@ pub(crate) struct StorageCheckSummary {
     failures: usize,
 }
 
+/// Emit a progress line for every `step` files checked in filename mode.
+/// `next_log` is the next count that should be reported; it advances past
+/// every milestone the summary has reached so a single large chunk can cross
+/// several at once.
+fn log_filename_progress(summary: &StorageCheckSummary, next_log: &mut usize, filename_only: bool) {
+    if !filename_only {
+        return;
+    }
+    const STEP: usize = 100;
+    while summary.checked >= *next_log {
+        log::info!("Storage check (filename): {} filenames checked", next_log);
+        *next_log += STEP;
+    }
+}
+
 /// Generic, resumable progress tracker for a system job that walks a large,
 /// deterministically-ordered collection (files, rows, ...).
 ///
@@ -479,6 +494,7 @@ impl TursoDatabase {
         let mut folder_index: u64 = 0;
 
         let mut summary = StorageCheckSummary::default();
+        let mut next_filename_log: usize = 100;
         let mut completed = true;
         'roots: for (_, root) in &roots {
             if self.should_exit() {
@@ -536,6 +552,7 @@ impl TursoDatabase {
                 )
                 .await?;
                 summary.checked += chunk.len();
+                log_filename_progress(&summary, &mut next_filename_log, filename_only);
             }
 
             // Top-level folders in name order. Folders before the cursor were
@@ -586,6 +603,7 @@ impl TursoDatabase {
                     )
                     .await?;
                     summary.checked += chunk.len();
+                    log_filename_progress(&summary, &mut next_filename_log, filename_only);
                     chunk.clear();
                 }
                 if !completed {
@@ -605,6 +623,7 @@ impl TursoDatabase {
                     )
                     .await?;
                     summary.checked += chunk.len();
+                    log_filename_progress(&summary, &mut next_filename_log, filename_only);
                 }
 
                 // Folder fully scanned: advance and persist the resume cursor.
