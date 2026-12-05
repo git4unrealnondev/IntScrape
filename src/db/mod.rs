@@ -809,6 +809,24 @@ impl TursoDatabase {
             serving_mode.as_str()
         };
 
+        // Set the journal mode in autocommit: turso refuses a change *out of*
+        // mvcc from inside a transaction ("cannot change out of mvcc mode from
+        // within a transaction"), so this has to run before the setup
+        // transaction below opens. Drain idle pooled connections first so the
+        // database-wide pragma only contends with this connection. A rejected
+        // switch falls back to the serving mode; the migration proceeds either
+        // way.
+        self.connection_pool.drain_idle();
+        if let Err(error) = connection
+            .pragma_update("journal_mode", &format!("'{migration_mode}'"))
+            .await
+        {
+            log::error!("Failed to enable journal_mode={migration_mode}: {error}");
+            let _ = connection
+                .pragma_update("journal_mode", &format!("'{serving_mode}'"))
+                .await;
+        }
+
         // Boot setup runs in its own short transaction, committed before the
         // migration loop. Each migration step below then runs in its own
         // transaction (see the loop), so a bulk-copy migration's MVCC version
@@ -819,22 +837,6 @@ impl TursoDatabase {
             // Resetting is_running to false on every boot, mirroring the legacy
             // database so a crash never leaves a job stuck as "running".
             self.jobs_reset_isrunning_sql(&conn).await?;
-
-            // Serve in the resolved journal mode (see the boot pragma in
-            // new_with_exit and `serving_journal_mode`). Re-applied every boot so a
-            // crash mid-slurp (which restores the pre-import serving mode) can
-            // never leave the db on an unintended journal. During an upgrade
-            // this is WAL instead of the serving mode (see above).
-            match conn
-                .pragma_update("journal_mode", &format!("'{migration_mode}'"))
-                .await
-            {
-                Ok(_) => {}
-                Err(error) => {
-                    log::error!("Failed to enable journal_mode={migration_mode}: {error}");
-                    conn.pragma_update("journal_mode", "'mvcc'").await?;
-                }
-            }
 
             conn.commit().await?;
         }
