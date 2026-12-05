@@ -841,14 +841,6 @@ impl TursoDatabase {
             conn.commit().await?;
         }
 
-        // The checkpoint threshold is a connection-level pragma, so it has to
-        // be applied after the serving journal mode is settled. Left at the
-        // engine's default, a popular tag's version chain grows for a long
-        // time before anything reclaims it, and a posting-list read degrades
-        // as it grows (measured at 3.2 us/row default vs 0.66 us/row tuned,
-        // and 430 ms vs 41 ms at the tail).
-        self.apply_mvcc_checkpoint_threshold().await;
-
         loop {
             // Every arm must either advance the stored version or return:
             // a `loop` that simply falls through (missing setting, missing
@@ -948,6 +940,18 @@ impl TursoDatabase {
                      {error}; the next boot re-applies it."
                 ),
             }
+        }
+
+        // Apply the MVCC checkpoint threshold once the connection is back in
+        // the serving (mvcc) mode. It is an MVCC-only pragma: under WAL -- the
+        // mode an upgrade runs in, or an operator's `INTSCRAPE_JOURNAL_MODE=wal`
+        // -- it errors with "MVCC not enabled", so it is skipped unless the
+        // serving mode is mvcc. Left at the engine's default, a popular tag's
+        // version chain grows for a long time before anything reclaims it, and
+        // a posting-list read degrades as it grows (measured at 3.2 us/row
+        // default vs 0.66 us/row tuned, and 430 ms vs 41 ms at the tail).
+        if serving_mode == "mvcc" {
+            self.apply_mvcc_checkpoint_threshold().await;
         }
 
         // Popular-tag FTS shadow: create/index on first boot or upgrade,
