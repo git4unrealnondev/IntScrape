@@ -136,9 +136,15 @@ async fn build_v14(path: &std::path::Path, namespaces: usize, rows_per_ns: u64) 
 /// stamp each with the namespace its partition belongs to.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn migration_14_to_15_backfills_every_partition_row() {
-    // Deliberately more rows than one SQL_CHUNK_SIZE so the pagination
-    // cursor has to advance more than once.
-    let rows_per_ns = crate::db::SQL_CHUNK_SIZE as u64 * 2 + 7;
+    // Shrink the backfill chunk so the pagination cursor has to advance more
+    // than once without inserting a million rows. The production default is
+    // ~1m; the env var only affects this process's migration calls.
+    // SAFETY: single-threaded test setup; the env var is process-local and
+    // only this test reads it (the no-partition test never reaches the loop).
+    unsafe { std::env::set_var("INTSCRAPE_BACKFILL_CHUNK_ROWS", "1000") };
+    // Deliberately more rows than one chunk so the pagination cursor has to
+    // advance more than once.
+    let rows_per_ns = 1000u64 * 2 + 7;
     let namespaces = 3;
     let path = temp_db_path("backfill").await;
     build_v14(&path, namespaces, rows_per_ns).await;
@@ -226,6 +232,7 @@ async fn migration_14_to_15_backfills_every_partition_row() {
     };
     assert_eq!(total2, total, "a re-run must not duplicate rows");
 
+    unsafe { std::env::remove_var("INTSCRAPE_BACKFILL_CHUNK_ROWS") };
     remove_db(&path);
 }
 

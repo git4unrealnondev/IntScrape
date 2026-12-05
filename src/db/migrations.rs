@@ -2,6 +2,25 @@ use turso::{Connection, Result};
 
 use crate::db::TursoDatabase;
 
+/// Rows per autocommit transaction in the 14->15 relationship backfill.
+///
+/// Under MVCC every inserted row version (full payload) is held in memory until
+/// its transaction commits, so this is the peak-memory knob for the migration:
+/// ~1m rows keeps peak RAM in the tens of MB while amortizing commit cost over
+/// a large batch. A whole-partition single-statement copy (the previous
+/// behaviour) grew memory with the library and OOM-killed the server at ~170 GB.
+///
+/// `INTSCRAPE_BACKFILL_CHUNK_ROWS` overrides it (tests shrink it to exercise
+/// multi-chunk pagination without inserting a million rows).
+fn backfill_chunk_rows() -> i64 {
+    const DEFAULT: i64 = 1_000_000;
+    std::env::var("INTSCRAPE_BACKFILL_CHUNK_ROWS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT)
+}
+
 impl TursoDatabase {
     ///
     /// Updatees the db from version 6 to 7
@@ -416,11 +435,24 @@ DROP TABLE IF EXISTS Tags_Popular;
     /// to read them) -- but note that a rollback needs the partitions
     /// refilled first, since rows written under `single` never reached them.
     ///
-    /// The backfill is set-based and restartable: one `INSERT OR IGNORE ...
-    /// SELECT ... FROM Relationship_{ns}` per partition, with the namespace as
-    /// a literal per arm. Conflicts on the flat table's primary key make a
-    /// re-run a no-op, and the engine streams the scan/insert server-side, so
-    /// nothing has to be chunked to bound statement size or memory.
+    /// The backfill is set-based and restartable: one
+    /// `INSERT OR IGNORE ... SELECT ... WHERE rowid > ? AND rowid <= ?` per
+    /// chunk, with the namespace as a literal per arm. Conflicts on the flat
+    /// table's primary key make a re-run a no-op, and each chunk is its own
+    /// autocommit transaction, so a restart mid-copy resumes from the last
+    /// committed chunk without any Rust-side cursor.
+    ///
+    /// **Chunking is required, not an optimization.** Under the default MVCC
+    /// journal mode every inserted row version (its full payload) is held in
+    /// the store's in-memory version maps until its transaction commits;
+    /// uncommitted versions are not durable and cannot spill. A single
+    /// `INSERT ... SELECT` for a whole partition -- even though the engine
+    /// streams the scan/insert server-side -- therefore grows RAM with the
+    /// partition size, because all of its rows stay uncommitted until the
+    /// statement (and the enclosing upgrade transaction) commits. A production
+    /// 14->15 upgrade was observed consuming ~170 GB and OOM-killing the
+    /// server. Committing every ~`backfill_chunk_rows()` rows bounds peak memory
+    /// to one chunk regardless of library size.
     pub(in crate::db) async fn update_db_14_to_15(&self, conn: &Connection) -> Result<()> {
         log::info!(
             "Migration 14->15: adding the flat Relationship table and backfilling it \
@@ -470,31 +502,61 @@ DROP TABLE IF EXISTS Tags_Popular;
         }
         partitions.sort_by_key(|(_, namespace_id)| *namespace_id);
 
+        // The namespace is a literal per arm: the partitions are separate
+        // tables, so a single `SELECT` cannot read more than one.
+        let chunk_rows = backfill_chunk_rows();
         for (table, namespace_id) in &partitions {
-            // One set-based statement per partition. The flat table's primary
-            // key is `(tag_id, file_id)` and `INSERT OR IGNORE` conflicts on
-            // exactly that, so a re-run (or a partition whose rows already
-            // exist) is a no-op rather than a duplicate -- the copy stays
-            // restartable without any Rust-side cursor.
+            // Keyset-paginate the partition by rowid, committing each chunk in
+            // its own autocommit transaction so MVCC memory is bounded to one
+            // chunk (see the doc comment above). `rowid` is the source
+            // partition's stable insertion order; keying on it (rather than the
+            // `(tag_id, file_id)` primary key) bounds a chunk to exactly
+            // `backfill_chunk_rows()` even when a single popular tag spans
+            // millions of files, which a tag_id keyset could not.
             //
-            // The namespace is a literal per arm: the partitions are separate
-            // tables, so a single `SELECT` cannot read more than one; the loop
-            // is over partitions, not over chunks. The engine streams the scan
-            // and insert server-side, so memory is O(1) regardless of how many
-            // rows a partition holds -- unlike the old keyset-paginated copy,
-            // which pulled every row into a `Vec` and rebuilt a
-            // `VALUES (?,?,?),...` statement per chunk.
-            let copied = conn
-                .execute(
-                    format!(
-                        "INSERT OR IGNORE INTO Relationship (file_id, tag_id, namespace)
-                         SELECT file_id, tag_id, {namespace_id} FROM {table}"
-                    ),
-                    (),
-                )
-                .await?;
+            // The boundary is `MAX(rowid)` over a streamed `LIMIT` subquery:
+            // the engine aggregates without materializing the chunk, so the
+            // probe is O(1) memory too. Each `INSERT` then covers
+            // `(last_rowid, boundary]`. `INSERT OR IGNORE` keeps a re-run (or a
+            // partition whose rows already landed) a no-op on the flat table's
+            // `(tag_id, file_id)` primary key.
+            let mut last_rowid: i64 = 0;
+            let mut copied_total: u64 = 0;
+            loop {
+                let boundary: Option<i64> = {
+                    let mut stmt = conn
+                        .prepare(&format!(
+                            "SELECT MAX(rowid) FROM (
+                                 SELECT rowid FROM {table}
+                                 WHERE rowid > ?1 ORDER BY rowid LIMIT {chunk_rows}
+                             )"
+                        ))
+                        .await?;
+                    stmt.query_row((last_rowid,)).await?.get::<Option<i64>>(0)?
+                };
+                // No rows left (MAX over an empty set is NULL), or a
+                // non-advancing cursor (defensive; cannot happen with
+                // `rowid > last_rowid`).
+                let Some(boundary) = boundary else { break };
+                if boundary <= last_rowid {
+                    break;
+                }
+
+                let copied = conn
+                    .execute(
+                        format!(
+                            "INSERT OR IGNORE INTO Relationship (file_id, tag_id, namespace)
+                             SELECT file_id, tag_id, {namespace_id} FROM {table}
+                             WHERE rowid > ?1 AND rowid <= ?2"
+                        ),
+                        (last_rowid, boundary),
+                    )
+                    .await?;
+                copied_total += copied as u64;
+                last_rowid = boundary;
+            }
             log::info!(
-                "Migration 14->15: backfilled {copied} rows from {table} into Relationship."
+                "Migration 14->15: backfilled {copied_total} rows from {table} into Relationship."
             );
         }
 

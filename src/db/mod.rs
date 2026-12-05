@@ -780,29 +780,64 @@ impl TursoDatabase {
     /// Checks the db on first boot, manages updates
     async fn check_db(&self) -> Result<()> {
         let mut connection = self.connect()?;
-        let conn = connection.transaction().await?;
 
-        // Resetting is_running to false on every boot, mirroring the legacy
-        // database so a crash never leaves a job stuck as "running".
-        self.jobs_reset_isrunning_sql(&conn).await?;
-
-        // Serve in the resolved journal mode (see the boot pragma in
-        // new_with_exit and `serving_journal_mode`). Re-applied every boot so a
-        // crash mid-slurp (which restores the pre-import serving mode) can
-        // never leave the db on an unintended journal.
-        let journal_mode = Self::serving_journal_mode();
-        match conn
-            .pragma_update("journal_mode", &format!("'{journal_mode}'"))
-            .await
-        {
-            Ok(_) => {}
-            Err(error) => {
-                log::error!("Failed to enable journal_mode={journal_mode}: {error}");
-                conn.pragma_update("journal_mode", "'mvcc'").await?;
-            }
-        }
-
+        // Load the settings cache up front so we can tell whether an upgrade
+        // is pending and choose the journal mode for it. Reading is
+        // mode-agnostic, so this is safe before the boot pragma below.
         self.load_cache().await?;
+
+        // An upgrade is the one phase that benefits from a different journal
+        // mode. Migrations run before the IPC accept loop starts -- single
+        // writer, no readers -- so MVCC's concurrency is unused, while its
+        // in-memory version store (one full-payload version per inserted row,
+        // held until commit) is exactly what made a 14->15 upgrade OOM at
+        // ~170 GB. WAL has no such store: the page cache spills to the WAL
+        // file, so memory is bounded by cache size regardless of transaction
+        // size, and bulk writes are faster. A rejected switch falls back to
+        // the serving mode and the migration proceeds either way.
+        let serving_mode = Self::serving_journal_mode();
+        let switched_to_wal =
+            self.setting_get_cache(&"SYSTEM_VERSION".to_string())
+                .await
+                .and_then(|setting| setting.num)
+                .map(|version| version < DB_VERSION)
+                .unwrap_or(false)
+                && serving_mode != "wal";
+        let migration_mode = if switched_to_wal {
+            "wal"
+        } else {
+            serving_mode.as_str()
+        };
+
+        // Boot setup runs in its own short transaction, committed before the
+        // migration loop. Each migration step below then runs in its own
+        // transaction (see the loop), so a bulk-copy migration's MVCC version
+        // store is bounded to one step instead of the whole upgrade.
+        {
+            let conn = connection.transaction().await?;
+
+            // Resetting is_running to false on every boot, mirroring the legacy
+            // database so a crash never leaves a job stuck as "running".
+            self.jobs_reset_isrunning_sql(&conn).await?;
+
+            // Serve in the resolved journal mode (see the boot pragma in
+            // new_with_exit and `serving_journal_mode`). Re-applied every boot so a
+            // crash mid-slurp (which restores the pre-import serving mode) can
+            // never leave the db on an unintended journal. During an upgrade
+            // this is WAL instead of the serving mode (see above).
+            match conn
+                .pragma_update("journal_mode", &format!("'{migration_mode}'"))
+                .await
+            {
+                Ok(_) => {}
+                Err(error) => {
+                    log::error!("Failed to enable journal_mode={migration_mode}: {error}");
+                    conn.pragma_update("journal_mode", "'mvcc'").await?;
+                }
+            }
+
+            conn.commit().await?;
+        }
 
         // The checkpoint threshold is a connection-level pragma, so it has to
         // be applied after the serving journal mode is settled. Left at the
@@ -854,54 +889,64 @@ impl TursoDatabase {
                         "Cannot upgrade from legacy db. check logs".to_string(),
                     ));
                 }
-                6 => {
-                    self.update_db_6_to_7(&conn).await?;
-                }
-                7 => {
-                    self.update_db_7_to_8(&conn).await?;
-                }
-                8 => {
-                    self.update_db_8_to_9(&conn).await?;
-                }
-                9 => {
-                    self.update_db_9_to_10(&conn).await?;
-                }
-                10 => {
-                    self.update_db_10_to_11(&conn).await?;
-                }
-                11 => {
-                    self.update_db_11_to_12(&conn).await?;
-                }
-                12 => {
-                    self.update_db_12_to_13(&conn).await?;
-                }
-                13 => {
-                    self.update_db_13_to_14(&conn).await?;
-                }
                 14 => {
-                    self.update_db_14_to_15(&conn).await?;
-                }
-                15 => {
-                    self.update_db_15_to_16(&conn).await?;
-                }
-                16 => {
-                    self.update_db_16_to_17(&conn).await?;
-                }
-                17 => {
-                    self.update_db_17_to_18(&conn).await?;
-                }
-                18 => {
-                    self.update_db_18_to_19(&conn).await?;
+                    // The 14->15 backfill commits in ~1m-row chunks (one
+                    // transaction per chunk) so its memory stays bounded even
+                    // in the MVCC fallback, and so it cannot be nested inside
+                    // an outer transaction. It runs its own autocommit
+                    // statements on the raw connection; see
+                    // `update_db_14_to_15`.
+                    self.update_db_14_to_15(&connection).await?;
                 }
                 _ => {
-                    return Err(turso::Error::Error(format!(
-                        "No upgrade path from db schema version {version_num} to {DB_VERSION}"
-                    )));
+                    // Every other step is atomic in a single transaction that
+                    // commits here, so a crash mid-upgrade restarts from the
+                    // last committed step rather than re-running the whole
+                    // upgrade in one transaction.
+                    let conn = connection.transaction().await?;
+                    match version_num {
+                        6 => self.update_db_6_to_7(&conn).await?,
+                        7 => self.update_db_7_to_8(&conn).await?,
+                        8 => self.update_db_8_to_9(&conn).await?,
+                        9 => self.update_db_9_to_10(&conn).await?,
+                        10 => self.update_db_10_to_11(&conn).await?,
+                        11 => self.update_db_11_to_12(&conn).await?,
+                        12 => self.update_db_12_to_13(&conn).await?,
+                        13 => self.update_db_13_to_14(&conn).await?,
+                        15 => self.update_db_15_to_16(&conn).await?,
+                        16 => self.update_db_16_to_17(&conn).await?,
+                        17 => self.update_db_17_to_18(&conn).await?,
+                        18 => self.update_db_18_to_19(&conn).await?,
+                        _ => {
+                            return Err(turso::Error::Error(format!(
+                                "No upgrade path from db schema version {version_num} to {DB_VERSION}"
+                            )));
+                        }
+                    }
+                    conn.commit().await?;
                 }
             }
         }
 
-        conn.commit().await?;
+        // Restore the serving journal mode after an upgrade that ran in WAL.
+        // Done on the same connection (idle, autocommit) so the database-wide
+        // pragma does not contend with a second connection. A failure here is
+        // non-fatal: the next boot re-applies the serving mode at the top of
+        // `check_db`.
+        if switched_to_wal {
+            match connection
+                .pragma_update("journal_mode", &format!("'{serving_mode}'"))
+                .await
+            {
+                Ok(_) => log::info!(
+                    "Migration: restored journal_mode={serving_mode} after the upgrade."
+                ),
+                Err(error) => log::warn!(
+                    "Migration: could not restore journal_mode={serving_mode} after the upgrade: \
+                     {error}; the next boot re-applies it."
+                ),
+            }
+        }
 
         // Popular-tag FTS shadow: create/index on first boot or upgrade,
         // verify-only on steady boots. Runs here (every boot, after the boot
