@@ -52,8 +52,9 @@ impact when the system is DB-limited:
 | `INTSCRAPE_JOURNAL_MODE` | `mvcc` | `wal` restores the old single-writer WAL mode for A/B comparison. MVCC was measured much faster for bulk writes on this codebase; don't switch back without re-measuring. |
 | `INTSCRAPE_WRITE_TX` | `CONCURRENT` (MVCC) | Transaction behavior for contended write paths. `IMMEDIATE` serializes writers (no MVCC retry waste, less parallelism). |
 | `INTSCRAPE_SERIALIZED_TX` | `IMMEDIATE` | Transaction behavior for DDL / serialized paths. |
+| `INTSCRAPE_IMPORT_CHECKPOINT_FILES` | `1000` | Files between `PRAGMA wal_checkpoint(PASSIVE)` calls during a directory import; `0` disables them. Each 1000-file import batch commits, but a commit only appends to the WAL — without periodic checkpoints the WAL grows for the whole run (2.7 GB observed) and the final fold has to write all of it at once. |
 
-MVCC passive checkpointing is enabled (`experimental_mvcc_passive_checkpoint`), so the existing `wal_checkpoint(TRUNCATE)` calls (shutdown, slurp batches, backups) can reclaim the MVCC logical log while readers are active instead of only as full truncates — important at millions-of-files scale, where the log is the main SSD-write amplifier.
+MVCC passive checkpointing is enabled (`experimental_mvcc_passive_checkpoint`), so the existing `wal_checkpoint` calls (shutdown, slurp batches, backups, and every import batch) can reclaim the MVCC logical log while readers are active instead of only as full truncates — important at millions-of-files scale, where the log is the main SSD-write amplifier.
 
 Every connection also gets a 1s busy timeout (`TursoDatabase::connect`),
 so `IMMEDIATE` writers wait for the lock briefly instead of failing and

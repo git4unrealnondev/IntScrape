@@ -539,3 +539,35 @@ async fn storage_check_resumes_from_saved_folder_cursor() {
         "completed scan must clear the saved cursor"
     );
 }
+
+/// The import checkpoints its own WAL; without this the file grows for the
+/// whole run and the final fold has to write all of it at once.
+#[tokio::test]
+async fn import_checkpoint_truncates_the_wal() {
+    let (db, temp_dir) = new_test_db().await;
+    let conn = db.connect().unwrap();
+    conn.execute("CREATE TABLE WalFill (v TEXT)", ()).await.unwrap();
+    let payload = "x".repeat(4096);
+    for _ in 0..128 {
+        conn.execute(
+            "INSERT INTO WalFill (v) VALUES (?1)",
+            turso::params_from_iter([payload.clone()]),
+        )
+        .await
+        .unwrap();
+    }
+    drop(conn);
+
+    let wal = temp_dir.path().join("system_jobs.db-wal");
+    let before = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
+    assert!(before > 0, "writes should have grown the WAL");
+
+    db.checkpoint_import_wal(1, 1000).await;
+    db.truncate_import_wal(1).await;
+
+    let after = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
+    assert!(
+        after < before,
+        "TRUNCATE should shrink the WAL: {before} -> {after}"
+    );
+}

@@ -48,6 +48,23 @@ const STORAGE_CHECK_BATCH: usize = 1000;
 /// the per-transaction cost that made per-file imports crawl under contention.
 const IMPORT_BATCH_SIZE: usize = 1000;
 
+/// Files between WAL checkpoints during a directory import.
+///
+/// Each batch already commits, but a commit only appends to the WAL. The import
+/// job runs for hours, and nothing folds those frames into the main database
+/// until shutdown/slurp/backup, so the WAL grows for the whole job (2.7 GB by
+/// the end of a 150k-file run) and the final checkpoint has to write all of it
+/// at once. Checking in every batch keeps the fold small and the WAL bounded.
+/// `INTSCRAPE_IMPORT_CHECKPOINT_FILES` overrides this; `0` disables it.
+const IMPORT_CHECKPOINT_EVERY: usize = 1000;
+
+fn import_checkpoint_every() -> usize {
+    std::env::var("INTSCRAPE_IMPORT_CHECKPOINT_FILES")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(IMPORT_CHECKPOINT_EVERY)
+}
+
 /// Outcome of one storage-check (cleanup) run.
 #[derive(Default, Debug)]
 pub(crate) struct StorageCheckSummary {
@@ -298,6 +315,8 @@ impl TursoDatabase {
         let mut imported = 0usize;
         let mut failed = 0usize;
         let mut processed = 0usize;
+        let checkpoint_every = import_checkpoint_every();
+        let mut next_checkpoint = checkpoint_every;
 
         for batch in files.chunks(IMPORT_BATCH_SIZE) {
             if self.should_exit() {
@@ -305,6 +324,7 @@ impl TursoDatabase {
                     "File-import job {} aborting: {processed} of {total} files processed",
                     job.id
                 );
+                self.truncate_import_wal(job.id).await;
                 return false;
             }
 
@@ -313,10 +333,21 @@ impl TursoDatabase {
             failed += bad;
             processed += batch.len();
 
+            if checkpoint_every > 0 && processed >= next_checkpoint {
+                self.checkpoint_import_wal(job.id, processed).await;
+                while next_checkpoint <= processed {
+                    next_checkpoint += checkpoint_every;
+                }
+            }
+
             log::info!(
                 "File-import job {} progress: {processed}/{total} files, {imported} imported, {failed} failed",
                 job.id
             );
+        }
+
+        if checkpoint_every > 0 {
+            self.truncate_import_wal(job.id).await;
         }
 
         log::info!(
@@ -327,6 +358,72 @@ impl TursoDatabase {
             location
         );
         failed == 0
+    }
+
+    /// Folds committed WAL frames into the main database during a long import.
+    ///
+    /// `PASSIVE` never blocks readers or the writer: it copies whatever frames
+    /// are not pinned by a snapshot and leaves the rest for the next call. That
+    /// keeps the WAL bounded while the concurrent scraper is running.
+    async fn checkpoint_import_wal(&self, job_id: u64, processed: usize) {
+        let Ok(conn) = self.connect() else {
+            log::warn!("File-import job {job_id}: could not connect to checkpoint the WAL");
+            return;
+        };
+
+        let started = std::time::Instant::now();
+        let mut busy = -1i64;
+        let mut log_frames = -1i64;
+        let mut copied = -1i64;
+        if let Err(error) = conn
+            .pragma_query("wal_checkpoint(PASSIVE)", |row| {
+                busy = row.get::<i64>(0).unwrap_or(-1);
+                log_frames = row.get::<i64>(1).unwrap_or(-1);
+                copied = row.get::<i64>(2).unwrap_or(-1);
+                Ok(())
+            })
+            .await
+        {
+            log::warn!("File-import job {job_id}: WAL checkpoint failed: {error}");
+            return;
+        }
+
+        log::info!(
+            "File-import job {job_id}: WAL checkpoint at {processed} files in {} ms \
+             (busy={busy}, log_frames={log_frames}, copied={copied})",
+            started.elapsed().as_millis()
+        );
+    }
+
+    /// Best-effort `TRUNCATE` after an import so the next job starts with an
+    /// empty WAL instead of inheriting this job's frames.
+    async fn truncate_import_wal(&self, job_id: u64) {
+        let Ok(conn) = self.connect() else {
+            return;
+        };
+
+        let started = std::time::Instant::now();
+        let mut busy = -1i64;
+        let mut log_frames = -1i64;
+        let mut copied = -1i64;
+        if let Err(error) = conn
+            .pragma_query("wal_checkpoint(TRUNCATE)", |row| {
+                busy = row.get::<i64>(0).unwrap_or(-1);
+                log_frames = row.get::<i64>(1).unwrap_or(-1);
+                copied = row.get::<i64>(2).unwrap_or(-1);
+                Ok(())
+            })
+            .await
+        {
+            log::warn!("File-import job {job_id}: final WAL truncate failed: {error}");
+            return;
+        }
+
+        log::info!(
+            "File-import job {job_id}: final WAL truncate in {} ms \
+             (busy={busy}, log_frames={log_frames}, copied={copied})",
+            started.elapsed().as_millis()
+        );
     }
 
     async fn run_slurp_job(&self, job: &DbJobsObj) -> bool {

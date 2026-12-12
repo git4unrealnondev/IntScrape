@@ -262,6 +262,7 @@ impl TursoDatabase {
         let mut prepared: Vec<PreparedImport> = Vec::new();
         let mut map: HashMap<FileManager, Vec<FileTagAction>> = HashMap::new();
         let mut failed = 0usize;
+        let hash_started = std::time::Instant::now();
 
         for path in files {
             match hash_import_file(path, &base, storage_id) {
@@ -280,11 +281,15 @@ impl TursoDatabase {
                 }
             }
         }
+        let hash_elapsed = hash_started.elapsed();
 
         // Phase 2: record every file in the DB before placing any of them. If
         // this fails, no source has been touched, so the batch is safe to retry.
         let recorded = prepared.len();
-        if let Err(error) = self.record_import_batch(map).await {
+        let record_started = std::time::Instant::now();
+        let record_result = self.record_import_batch(map).await;
+        let record_elapsed = record_started.elapsed();
+        if let Err(error) = record_result {
             log::error!("Failed to record import batch of {recorded} file(s): {error}");
             return (0, failed + recorded);
         }
@@ -292,6 +297,7 @@ impl TursoDatabase {
         // Phase 3: now that the files are durably recorded, place them. A
         // placement failure leaves the source intact (the DB already has the
         // file), so a re-import finishes the job.
+        let place_started = std::time::Instant::now();
         for item in &prepared {
             if let Err(error) = place_import_file(&item.source, &item.storage_path, action) {
                 log::error!(
@@ -300,6 +306,17 @@ impl TursoDatabase {
                 );
             }
         }
+        let place_elapsed = place_started.elapsed();
+
+        log::info!(
+            "Import batch: {} files ({} recorded, {} failed) — hash {} ms, record {} ms, place {} ms",
+            files.len(),
+            recorded,
+            failed,
+            hash_elapsed.as_millis(),
+            record_elapsed.as_millis(),
+            place_elapsed.as_millis()
+        );
 
         (recorded, failed)
     }
