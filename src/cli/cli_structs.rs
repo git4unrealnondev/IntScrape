@@ -147,6 +147,9 @@ pub enum Database {
     RemoveWhereNot(NamespaceInfo),
     /// Compresses the databases tag & relationships. Will add parent support soon.
     CompressDatabase,
+    /// Full offline VACUUM: checkpoint-truncates and rewrites the database
+    /// file, reclaiming freelist bloat. Run with the daemon stopped.
+    Vacuum,
     /// Checks the in memory DB
     CheckInMemdb,
     /// Checks the consistency of the database

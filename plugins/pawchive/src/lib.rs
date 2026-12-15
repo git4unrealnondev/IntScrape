@@ -123,6 +123,7 @@ pub fn url_dump_impl(
                 ud.insert("pawchive_profile_user_id".into(), uid.to_string());
                 ud.insert("pawchive_profile_service".into(), "patreon".into());
                 out.push(ScraperDataReturn {
+                    drop_on_404: false,
                     job: PluginJob {
                         site: scraperdata.job.site.clone(),
                         priority: scraperdata.job.priority,
@@ -142,6 +143,7 @@ pub fn url_dump_impl(
                 let mut ud = scraperdata.job.user_data.clone();
                 ud.insert("pawchive_search_query".into(), q.clone());
                 out.push(ScraperDataReturn {
+                    drop_on_404: false,
                     job: PluginJob {
                         site: scraperdata.job.site.clone(),
                         priority: scraperdata.job.priority,
@@ -242,6 +244,7 @@ pub fn url_dump_impl(
                 let mut p_data = base_user_data.clone();
                 p_data.insert("pawchive_profile_fetched".into(), "1".into());
                 out.push(ScraperDataReturn {
+                    drop_on_404: false,
                     job: PluginJob {
                         priority: shared_types::DEFAULT_PRIORITY + 1,
                         site: scraperdata.job.site.clone(),
@@ -286,6 +289,7 @@ pub fn url_dump_impl(
                     profile_svc, profile_user
                 );
                 out.push(ScraperDataReturn {
+                    drop_on_404: false,
                     job: PluginJob {
                         site: scraperdata.job.site.clone(),
                         priority: scraperdata.job.priority,
@@ -314,6 +318,7 @@ pub fn url_dump_impl(
             }
             let profile_url = format!("https://{SITE_ROOT}/{service}/user/{user_id}");
             out.push(ScraperDataReturn {
+                drop_on_404: false,
                 job: PluginJob {
                     site: scraperdata.job.site.clone(),
                     priority: shared_types::DEFAULT_PRIORITY - 4,
@@ -333,6 +338,7 @@ pub fn url_dump_impl(
                 let user_api_url =
                     format!("https://{SITE_ROOT}/api/v1/{}/user/{}?o={}", service, user_id, o);
                 out.push(ScraperDataReturn {
+                    drop_on_404: false,
                     job: PluginJob {
                         site: scraperdata.job.site.clone(),
                         priority: scraperdata.job.priority,
@@ -460,6 +466,7 @@ pub fn url_dump_impl(
                     }
                 };
                 out.push(ScraperDataReturn {
+                    drop_on_404: false,
                     job: shared_types::PluginJob {
                         site: scraperdata.job.site.clone(),
                         priority: shared_types::DEFAULT_PRIORITY - 2,
@@ -474,6 +481,7 @@ pub fn url_dump_impl(
                 });
             } else {
                 out.push(ScraperDataReturn {
+                    drop_on_404: false,
                     job: shared_types::PluginJob {
                         site: scraperdata.job.site.clone(),
                         priority: scraperdata.job.priority,
@@ -973,6 +981,7 @@ pub fn parser_call_impl(
             profile_data.insert("pawchive_profile_user_id".into(), post.user.clone());
             profile_data.insert("pawchive_profile_service".into(), post.service.clone());
             jobs.insert(ScraperDataReturn {
+                drop_on_404: false,
                 job: PluginJob {
                     priority: DEFAULT_PRIORITY - 3,
                     site: scraperdata.job.site.clone(),
@@ -1060,6 +1069,7 @@ pub fn parser_call_impl(
             profile_data.insert("pawchive_profile_user_id".into(), post.user.clone());
             profile_data.insert("pawchive_profile_service".into(), post.service.clone());
             jobs.insert(ScraperDataReturn {
+                drop_on_404: false,
                 job: PluginJob {
                     priority: DEFAULT_PRIORITY - 3,
                     site: scraperdata.job.site.clone(),
@@ -1087,6 +1097,7 @@ pub fn parser_call_impl(
                 user_data.insert("comments_count".into(), count.to_string());
             }
             jobs.insert(ScraperDataReturn {
+                drop_on_404: false,
                 job: PluginJob {
                     priority: DEFAULT_PRIORITY - 2,
                     site: scraperdata.job.site.clone(),
@@ -1401,6 +1412,7 @@ pub fn parser_call_impl(
                 .cloned()
                 .unwrap_or_default();
             jobs.insert(ScraperDataReturn {
+                drop_on_404: false,
                 job: PluginJob {
                     site: scraperdata.job.site.clone(),
                     priority: scraperdata.job.priority,

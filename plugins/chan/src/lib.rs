@@ -225,6 +225,8 @@ pub fn parser_call_impl(
                         ..Default::default()
                     }));
                     jobs.insert(ScraperDataReturn {
+                        // A thread page that 404s is deleted: drop its job.
+                        drop_on_404: true,
                         job: PluginJob {
                             site: scraperdata.job.site.clone(),
                             param,
@@ -417,6 +419,9 @@ fn extract_board_info(
             ScraperParam::Url(url) => {
                 let param = vec![ScraperParam::Url(url.clone())];
                 scraper_return.push(ScraperDataReturn {
+                    // Direct URL jobs: drop on 404 unless it's a catalog
+                    // search (those keep retrying next boot).
+                    drop_on_404: !url.url.ends_with("catalog.json"),
                     job: PluginJob {
                         site: scraperdata.job.site.clone(),
                         user_data: scraperdata.job.user_data.clone(),
@@ -457,9 +462,15 @@ fn extract_board_info(
                 ..Default::default()
             };
             scraper_return.push(ScraperDataReturn {
+                // Catalog search: keep the job on 404.
+                drop_on_404: false,
                 job,
                 skip_conditions: vec![],
             });
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests/lib.rs"]
+mod tests;

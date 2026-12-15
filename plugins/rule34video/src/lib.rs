@@ -105,6 +105,7 @@ pub fn url_dump_impl(
             ..Default::default()
         }));
         out.push(ScraperDataReturn {
+            drop_on_404: false,
             job: shared_types::PluginJob {
                 site: scraperdata.job.site.clone(),
                 priority: shared_types::DEFAULT_PRIORITY - 2,
@@ -121,6 +122,7 @@ pub fn url_dump_impl(
             let mut param = params.clone();
             param.push(ScraperParam::Url(url));
             out.push(ScraperDataReturn {
+                drop_on_404: false,
                 job: shared_types::PluginJob {
                     site: scraperdata.job.site.clone(),
                     priority: shared_types::DEFAULT_PRIORITY - 2,
@@ -295,6 +297,7 @@ fn listing_pagination_job(
     }));
 
     Some(ScraperDataReturn {
+        drop_on_404: false,
         job: shared_types::PluginJob {
             site: scraperdata.job.site.clone(),
             priority: shared_types::DEFAULT_PRIORITY - 2,
@@ -346,6 +349,7 @@ fn add_video_jobs(
         let skip_conditions = skip_conditions_for(&video_url);
 
         jobs.insert(ScraperDataReturn {
+            drop_on_404: false,
             job: PluginJob {
                 site: scraperdata.job.site.clone(),
                 priority: shared_types::DEFAULT_PRIORITY - 2,

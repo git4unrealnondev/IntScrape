@@ -96,6 +96,7 @@ const E6_POST: &str = r#"{
 
 fn parse_e6(payload: &str) -> Vec<shared_types::ScraperReturn> {
     let scraperdata = shared_types::ScraperDataReturn {
+        drop_on_404: false,
         job: shared_types::PluginJob {
             site: "e621".into(),
             ..Default::default()
@@ -236,6 +237,7 @@ fn parses_a_floofgens_post() {
         }
     }]}"#;
     let scraperdata = shared_types::ScraperDataReturn {
+        drop_on_404: false,
         job: shared_types::PluginJob {
             site: "floofgens".into(),
             ..Default::default()

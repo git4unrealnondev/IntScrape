@@ -437,6 +437,14 @@ async fn run(
                     })
                     .await;
                 }
+                Database::Vacuum => {
+                    match db.vacuum_offline().await {
+                        Ok((before, after)) => cli_out(format!(
+                            "Vacuum complete: {before} -> {after} pages (run with the daemon stopped for best effect)"
+                        )),
+                        Err(error) => cli_out(format!("Vacuum failed: {error}")),
+                    }
+                }
                 _ => {}
             },
             cli_structs::TasksStruct::Login(args) => {

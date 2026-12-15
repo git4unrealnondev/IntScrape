@@ -97,6 +97,7 @@ pub fn url_dump_impl(
         if let ScraperParam::Url(url) = param {
             let param = vec![ScraperParam::Url(url.clone())];
             out.push(ScraperDataReturn {
+                drop_on_404: false,
                 job: PluginJob {
                     site: scraperdata.job.site.clone(),
                     priority: DEFAULT_PRIORITY,
@@ -110,6 +111,7 @@ pub fn url_dump_impl(
             if !url.url.contains("/chapter/") {
                 for i in 1..9999 {
                     out.push(ScraperDataReturn {
+                        drop_on_404: false,
                         job: PluginJob {
                             priority: DEFAULT_PRIORITY - 1,
                             site: scraperdata.job.site.clone(),

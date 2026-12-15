@@ -196,6 +196,7 @@ pub fn url_dump_impl(
             let url = build_url(&temp_params, Some(i), &site);
             if let Some(url) = url {
                 out.push(ScraperDataReturn {
+                    drop_on_404: false,
                     job: PluginJob {
                         site: scraperdata.job.site.clone(),
                         priority: DEFAULT_PRIORITY - 2,
@@ -216,6 +217,7 @@ pub fn url_dump_impl(
         let mut temp_params = vec![param.clone()];
         temp_params.extend(login_params.clone());
         out.push(ScraperDataReturn {
+            drop_on_404: false,
             job: PluginJob {
                 site: scraperdata.job.site.clone(),
                 priority: DEFAULT_PRIORITY - 2,

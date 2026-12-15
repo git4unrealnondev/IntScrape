@@ -460,6 +460,7 @@ pub fn url_dump_impl(
 
             if let Some(url) = url {
                 out.push(ScraperDataReturn {
+                    drop_on_404: false,
                     job: shared_types::PluginJob {
                         site: scraperdata.job.site.clone(),
                         priority: shared_types::DEFAULT_PRIORITY - 2,
@@ -480,6 +481,7 @@ pub fn url_dump_impl(
         let mut temp_params = vec![param.clone()];
         temp_params.extend(login_params.clone());
         out.push(ScraperDataReturn {
+            drop_on_404: false,
             job: shared_types::PluginJob {
                 site: scraperdata.job.site.clone(),
                 priority: shared_types::DEFAULT_PRIORITY - 2,
@@ -792,6 +794,7 @@ pub fn parser_call_impl(
                         let parse_url =
                             format!("https://{}/pools.json?search[id]={}", site.host(), pool_id);
                         jobs.insert(ScraperDataReturn {
+                            drop_on_404: false,
                             job: PluginJob {
                                 site: scraperdata.job.site.clone(),
                                 param: vec![ScraperParam::Url(shared_types::Url {
@@ -1018,6 +1021,7 @@ pub fn parser_call_impl(
                                     user_data.insert("recursion".into(), "false".into());
 
                                     jobs.insert(ScraperDataReturn {
+                                        drop_on_404: false,
                                         job: PluginJob {
                                             site: scraperdata.job.site.clone(),
                                             param: vec![ScraperParam::Url(shared_types::Url {
@@ -1082,6 +1086,7 @@ pub fn parser_call_impl(
 
             if recursion && let Some(url) = build_url(&local_params, None, &site) {
                 jobs.insert(ScraperDataReturn {
+                    drop_on_404: false,
                     job: PluginJob {
                         site: scraperdata.job.site.clone(),
                         param: vec![ScraperParam::Url(shared_types::Url {

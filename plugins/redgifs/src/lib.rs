@@ -159,6 +159,7 @@ pub fn url_dump_impl(scraperdata: &ScraperDataReturn) -> Vec<ScraperDataReturn> 
         let mut user_data = job.user_data.clone();
         user_data.insert(key::KIND.to_string(), kind.as_str().to_string());
         return vec![ScraperDataReturn {
+            drop_on_404: false,
             job: request::job_for(kind, user_data),
             skip_conditions: Vec::new(),
         }];
@@ -188,6 +189,7 @@ pub fn url_dump_impl(scraperdata: &ScraperDataReturn) -> Vec<ScraperDataReturn> 
     }
 
     vec![ScraperDataReturn {
+        drop_on_404: false,
         job: request::job_for(kind, user_data),
         skip_conditions: Vec::new(),
     }]

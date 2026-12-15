@@ -543,6 +543,7 @@ pub fn url_dump_impl(data: &ScraperDataReturn) -> Vec<ScraperDataReturn> {
                 continue;
             }
             out.push(ScraperDataReturn {
+                drop_on_404: false,
                 job: queued_job(&url),
                 skip_conditions: vec![],
             });

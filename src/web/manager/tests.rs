@@ -1505,3 +1505,14 @@ mod image_hash_agreement {
         );
     }
 }
+
+#[test]
+fn exhausted_404_drop_decision() {
+    // Global setting drops everything, flagged or not.
+    assert!(super::should_drop_exhausted_404(true, false));
+    assert!(super::should_drop_exhausted_404(true, true));
+    // Plugin flagged this job (e.g. chan thread job): drop.
+    assert!(super::should_drop_exhausted_404(false, true));
+    // Default: keep for next boot (catalog/listing jobs land here).
+    assert!(!super::should_drop_exhausted_404(false, false));
+}

@@ -44,6 +44,7 @@ const LISTING_HTML: &str = r#"
 
 fn data() -> ScraperDataReturn {
     ScraperDataReturn {
+        drop_on_404: false,
         job: PluginJob {
             site: "furaffinity".into(),
             ..Default::default()
@@ -299,6 +300,7 @@ fn parse_listing_page() {
 #[test]
 fn url_dump_does_not_fan_out() {
     let mk = |p: ScraperParam| ScraperDataReturn {
+        drop_on_404: false,
         job: PluginJob {
             site: "furaffinity".into(),
             param: vec![p],
@@ -383,6 +385,7 @@ fn normalize_html_is_order_stable() {
 #[test]
 fn url_dump_attaches_cookie_modifiers() {
     let entry = ScraperDataReturn {
+        drop_on_404: false,
         job: PluginJob {
             site: "furaffinity".into(),
             param: vec![
@@ -420,6 +423,7 @@ fn cookie_modifiers_dedupes_bloated_header() {
     // header. The header must collapse to one `a` and one `b`.
     let bloated = vec!["a=AVAL; b=BVAL"; 150].join("; ");
     let entry = ScraperDataReturn {
+        drop_on_404: false,
         job: PluginJob {
             site: "furaffinity".into(),
             param: vec![

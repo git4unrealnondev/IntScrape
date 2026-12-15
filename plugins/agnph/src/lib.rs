@@ -104,6 +104,7 @@ pub fn url_dump_impl(
             ..Default::default()
         }));
         out.push(ScraperDataReturn {
+            drop_on_404: false,
             job: shared_types::PluginJob {
                 site: scraperdata.job.site.clone(),
                 priority: shared_types::DEFAULT_PRIORITY - 2,
@@ -120,6 +121,7 @@ pub fn url_dump_impl(
             let mut param = params.clone();
             param.push(ScraperParam::Url(url));
             out.push(ScraperDataReturn {
+                drop_on_404: false,
                 job: shared_types::PluginJob {
                     site: scraperdata.job.site.clone(),
                     priority: shared_types::DEFAULT_PRIORITY - 2,
@@ -191,6 +193,7 @@ pub fn parser_call_impl(
         for pagenum in 2..last_page_number {
             if let Some(url) = build_url(&scraperdata.job.param, pagenum) {
                 jobs.insert(ScraperDataReturn {
+                    drop_on_404: false,
                     job: shared_types::PluginJob {
                         site: scraperdata.job.site.clone(),
                         priority: shared_types::DEFAULT_PRIORITY - 1,
@@ -236,6 +239,7 @@ pub fn parser_call_impl(
 
             user_data.insert("post_id".into(), post_id.to_string());
             jobs.insert(ScraperDataReturn {
+                drop_on_404: false,
                 job: shared_types::PluginJob {
                     site: scraperdata.job.site.clone(),
                     priority: shared_types::DEFAULT_PRIORITY - 2,
@@ -280,6 +284,7 @@ pub fn parser_call_impl(
         }
 
         jobs.insert(ScraperDataReturn {
+            drop_on_404: false,
             job: shared_types::PluginJob {
                 site: scraperdata.job.site.clone(),
                 priority: shared_types::DEFAULT_PRIORITY - 3,

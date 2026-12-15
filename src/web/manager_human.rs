@@ -128,6 +128,7 @@ impl PluginStorage {
         let plugin_data_return = match tokio::task::spawn_blocking(move || {
             local_self.download_manager.plugin_manager.url_dump(
                 &ScraperDataReturn {
+                    drop_on_404: false,
                     job: local_job.config.clone(),
                     ..Default::default()
                 },
@@ -179,6 +180,7 @@ impl PluginStorage {
                 if let Ok(url_dump) = tokio::task::spawn_blocking(move || {
                     self_temp.download_manager.plugin_manager.url_dump(
                         &ScraperDataReturn {
+                            drop_on_404: false,
                             job: job_config,
                             ..Default::default()
                         },

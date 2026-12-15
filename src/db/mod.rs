@@ -50,6 +50,10 @@ pub const SYSTEM_STORAGE_CHECK_REDOWNLOAD_MODE: &str = "redownload";
 /// site name (empty = every site), and the work is delegated to whichever
 /// plugin registered the `namespace_fix` callback.
 pub const SYSTEM_NAMESPACE_FIX_SITE: &str = "SYSTEM_NAMESPACE_FIX";
+/// Periodic freelist reclamation: runs `VACUUM` when the database would
+/// otherwise sit on bloated freelist pages. Auto-registered at boot unless
+/// the `SYSTEM_vacuum_enabled` setting is `false`.
+pub const SYSTEM_VACUUM_SITE: &str = "SYSTEM_VACUUM";
 
 /// Maximum rows per generated SQL batch. Turso supports up to 32766 bound
 /// variables per statement; the widest batch currently uses seven variables
@@ -711,6 +715,11 @@ impl TursoDatabase {
 
         out.check_db().await.unwrap();
 
+        // Register the recurring vacuum job (no-op when the
+        // SYSTEM_vacuum_enabled setting is "false" or a vacuum job is
+        // already queued).
+        out.ensure_vacuum_job().await;
+
         Arc::new(out)
     }
 
@@ -755,6 +764,12 @@ impl TursoDatabase {
     pub(crate) fn ipc_task_finished(&self) {
         self.ipc_active
             .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Number of IPC handler tasks currently in flight. The vacuum job
+    /// uses this (with the running-jobs table) as its idleness signal.
+    pub(crate) fn ipc_active_count(&self) -> usize {
+        self.ipc_active.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Blocks the IPC accept loop from taking new connections, then waits for

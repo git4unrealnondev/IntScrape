@@ -213,6 +213,7 @@ fn url_dump_impl(
     for url in url_params_cleaned {
         if url.contains("/post/view") {
             out.push(ScraperDataReturn {
+                drop_on_404: false,
                 job: shared_types::PluginJob {
                     site: scraperdata.job.site.clone(),
                     priority: DEFAULT_PRIORITY - 2,
@@ -255,6 +256,7 @@ fn url_dump_impl(
                 let mut param = login_params.clone();
                 param.push(ScraperParam::Url(normalized_url));
                 out.push(ScraperDataReturn {
+                    drop_on_404: false,
                     job: shared_types::PluginJob {
                         site: scraperdata.job.site.clone(),
                         priority: DEFAULT_PRIORITY - 2,
@@ -282,6 +284,7 @@ fn url_dump_impl(
                 format!("/{page}")
             };
             out.push(ScraperDataReturn {
+                drop_on_404: false,
                 job: shared_types::PluginJob {
                     site: scraperdata.job.site.clone(),
                     priority: DEFAULT_PRIORITY - 1, // Higher priority for search/list pages
@@ -305,6 +308,7 @@ fn url_dump_impl(
         ..Default::default()
     }));
     out.push(ScraperDataReturn {
+        drop_on_404: false,
         job: shared_types::PluginJob {
             site: scraperdata.job.site.clone(),
             priority: DEFAULT_PRIORITY - 1, // Higher priority for search/list pages
@@ -322,6 +326,7 @@ fn url_dump_impl(
                 let mut param = login_params.clone();
                 param.push(ScraperParam::Url(url));
                 out.push(ScraperDataReturn {
+                    drop_on_404: false,
                     job: shared_types::PluginJob {
                         site: scraperdata.job.site.clone(),
                         priority: DEFAULT_PRIORITY - 2,
@@ -598,6 +603,7 @@ fn enqueue_job(
         ..Default::default()
     }));
     jobs.insert(ScraperDataReturn {
+        drop_on_404: false,
         job: PluginJob {
             site: parent_job.site.clone(),
             priority,

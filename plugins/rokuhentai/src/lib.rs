@@ -921,6 +921,7 @@ impl Scope {
 /// A job for `url`, inheriting the current job's site and user data.
 fn job(scraperdata: &ScraperDataReturn, url: String, priority: u64) -> ScraperDataReturn {
     ScraperDataReturn {
+        drop_on_404: false,
         job: shared_types::PluginJob {
             site: scraperdata.job.site.clone(),
             priority,
@@ -1218,6 +1219,7 @@ pub fn url_dump_impl(scraperdata: &ScraperDataReturn) -> Vec<ScraperDataReturn> 
 
     if let Some(url) = build_search_url(&terms) {
         out.push(ScraperDataReturn {
+            drop_on_404: false,
             job: shared_types::PluginJob {
                 site: scraperdata.job.site.clone(),
                 priority: DEFAULT_PRIORITY - 2,
@@ -1241,6 +1243,7 @@ pub fn url_dump_impl(scraperdata: &ScraperDataReturn) -> Vec<ScraperDataReturn> 
             let mut param = params.clone();
             param.push(ScraperParam::Url(url.clone()));
             out.push(ScraperDataReturn {
+                drop_on_404: false,
                 job: shared_types::PluginJob {
                     site: scraperdata.job.site.clone(),
                     priority: DEFAULT_PRIORITY - 2,

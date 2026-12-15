@@ -217,6 +217,7 @@ pub fn parser_call_impl(
                 };
 
                 jobs.insert(ScraperDataReturn {
+                    drop_on_404: false,
                     job,
                     skip_conditions: vec![],
                 });
@@ -408,6 +409,7 @@ pub fn parser_call_impl(
 
             let mut jobs = HashSet::new();
             jobs.insert(ScraperDataReturn {
+                drop_on_404: false,
                 job,
                 skip_conditions: vec![],
             });
@@ -489,6 +491,7 @@ pub fn parser_call_impl(
 
             let mut jobs = HashSet::new();
             jobs.insert(ScraperDataReturn {
+                drop_on_404: false,
                 job,
                 skip_conditions: vec![SkipIf::ParentsRelate(PluginTag {
                     tag: Tag {
@@ -580,6 +583,7 @@ pub fn parser_call_impl(
 
             let mut jobs = HashSet::new();
             jobs.insert(ScraperDataReturn {
+                drop_on_404: false,
                 job,
                 skip_conditions: vec![],
             });

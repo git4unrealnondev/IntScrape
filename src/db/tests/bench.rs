@@ -1470,6 +1470,7 @@ fn db_bench_flush_batch_sweep() {
         };
 
         let make_job = |i: usize| ScraperDataReturn {
+            drop_on_404: false,
             job: PluginJob {
                 time: 0,
                 reptime: 0,

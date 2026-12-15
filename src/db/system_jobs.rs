@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -17,7 +17,7 @@ use turso::Connection;
 use crate::backup_path::dated_backup_destination;
 use crate::db::{
     SQL_CHUNK_SIZE, SYSTEM_DATABASE_BACKUP_SITE, SYSTEM_DATABASE_SLURP_SITE, SYSTEM_FILE_HASH_SITE,
-    SYSTEM_FILE_IMPORT_SITE, SYSTEM_FILE_SIZE_SITE, SYSTEM_NAMESPACE_FIX_SITE,
+    SYSTEM_FILE_IMPORT_SITE, SYSTEM_FILE_SIZE_SITE, SYSTEM_NAMESPACE_FIX_SITE, SYSTEM_VACUUM_SITE,
     SYSTEM_STORAGE_CHECK_FILENAME_MODE, SYSTEM_STORAGE_CHECK_REDOWNLOAD_MODE, SYSTEM_STORAGE_CHECK_SITE,
 };
 use crate::web::manager::hash_bytes;
@@ -211,6 +211,7 @@ impl TursoDatabase {
             },
             SYSTEM_STORAGE_CHECK_SITE => self.run_storage_check_job(job).await,
             SYSTEM_NAMESPACE_FIX_SITE => self.run_namespace_fix_job(job).await,
+            SYSTEM_VACUUM_SITE => self.run_vacuum_job(job).await,
             _ => return false,
         };
 
@@ -220,6 +221,133 @@ impl TursoDatabase {
 
         self.complete_system_job(job).await;
         success
+    }
+
+    /// Registers the recurring vacuum job if none is queued and the
+    /// `SYSTEM_vacuum_enabled` setting is not `false`. Called once at
+    /// database open; the job then reschedules itself via its
+    /// `AlwaysTime` recreation. Interval (seconds) comes from
+    /// `SYSTEM_vacuum_interval_secs` at registration time (default a day).
+    pub(crate) async fn ensure_vacuum_job(&self) {
+        let enabled = self
+            .setting_get_sync("SYSTEM_vacuum_enabled")
+            .await
+            .and_then(|setting| setting.param);
+        if enabled.as_deref().map(str::trim) == Some("false") {
+            return;
+        }
+        if self
+            .jobs_get_all()
+            .await
+            .iter()
+            .any(|job| job.config.site == SYSTEM_VACUUM_SITE)
+        {
+            return;
+        }
+        let interval = self
+            .setting_get_sync("SYSTEM_vacuum_interval_secs")
+            .await
+            .and_then(|setting| setting.param)
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .filter(|seconds| *seconds > 0)
+            .unwrap_or(86_400);
+        self.jobs_add_single(PluginJob {
+            time: crate::helper_functions::get_sys_time_in_secs(),
+            reptime: interval,
+            priority: 1,
+            recreation: Some(DbJobRecreation::AlwaysTime(interval, None)),
+            site: SYSTEM_VACUUM_SITE.to_string(),
+            param: Vec::new(),
+            user_data: BTreeMap::new(),
+        })
+        .await;
+        log::info!(
+            "Registered recurring vacuum job every {interval}s \
+             (disable with SYSTEM_vacuum_enabled=false)"
+        );
+    }
+
+    async fn pragma_i64(&self, conn: &Connection, name: &str) -> i64 {
+        match conn.query(&format!("PRAGMA {name};"), ()).await {
+            Ok(mut rows) => match rows.next().await {
+                Ok(Some(row)) => row.get::<i64>(0).unwrap_or(-1),
+                _ => -1,
+            },
+            Err(_) => -1,
+        }
+    }
+
+    /// True when nothing else is using the database: no other job is
+    /// running and no IPC handler is in flight.
+    async fn vacuum_db_is_idle(&self, self_job_id: u64) -> bool {
+        if self.ipc_active_count() > 0 {
+            return false;
+        }
+        !self
+            .jobs_get_all()
+            .await
+            .iter()
+            .any(|job| job.id != self_job_id && job.isrunning)
+    }
+
+    /// Periodic idle maintenance. Turso 0.8.4 cannot do a safe unattended
+    /// full `VACUUM` from a pooled daemon (MVCC vacuum panics while other
+    /// connections hold table versions, incremental autovacuum has no
+    /// builder flag, and `freelist_count` is a stub returning 0), so the
+    /// job only: runs when idle (no running jobs, no in-flight IPC), folds
+    /// the MVCC log with a TRUNCATE checkpoint, and logs the page count so
+    /// bloat growth is visible. Actual file shrinkage is the operator-run
+    /// `tasks database vacuum` path (daemon stopped, single connection).
+    async fn run_vacuum_job(&self, job: &DbJobsObj) -> bool {
+        if !self.vacuum_db_is_idle(job.id).await {
+            log::info!(
+                "Vacuum job {}: database busy (ipc_active={}); deferring",
+                job.id,
+                self.ipc_active_count()
+            );
+            return true;
+        }
+        let conn = match self.connect() {
+            Ok(conn) => conn,
+            Err(error) => {
+                log::error!("Vacuum job {}: connect failed: {error}", job.id);
+                return false;
+            }
+        };
+        let pages = self.pragma_i64(&conn, "page_count").await;
+        if let Err(error) = conn.pragma_query("wal_checkpoint(TRUNCATE)", |_row| Ok(())).await {
+            log::error!("Vacuum job {}: checkpoint failed: {error}", job.id);
+            return false;
+        }
+        log::info!(
+            "Vacuum job {}: checkpointed idle database ({pages} pages); \
+             run `intscrape tasks database vacuum` with the daemon stopped to reclaim file space",
+            job.id
+        );
+        true
+    }
+
+    /// Offline full VACUUM: checkpoint-truncate, then VACUUM on a fresh
+    /// connection after draining pooled idle connections. Refuses while
+    /// IPC handlers are in flight; intended to run from the CLI with the
+    /// daemon stopped (single-connection vacuum is the only mode Turso's
+    /// MVCC vacuum survives — see `run_vacuum_job`). Returns
+    /// (pages_before, pages_after).
+    pub async fn vacuum_offline(&self) -> Result<(i64, i64), Box<dyn std::error::Error>> {
+        if self.ipc_active_count() > 0 {
+            return Err(
+                "refusing to vacuum while IPC requests are in flight; stop the daemon first"
+                    .into(),
+            );
+        }
+        self.connection_pool.drain_idle();
+        let conn = self.connect()?;
+        let pages_before = self.pragma_i64(&conn, "page_count").await;
+        conn.pragma_query("wal_checkpoint(TRUNCATE)", |_row| Ok(()))
+            .await?;
+        self.vacuum(&conn).await?;
+        let pages_after = self.pragma_i64(&conn, "page_count").await;
+        Ok((pages_before, pages_after))
     }
 
     async fn run_backup_job(&self, job: &DbJobsObj) -> bool {

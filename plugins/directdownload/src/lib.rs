@@ -173,6 +173,7 @@ fn on_regex_impl(
     CallbackReturn {
         tags: HashSet::new(),
         jobs: HashSet::from([ScraperDataReturn {
+            drop_on_404: false,
             job: queued_job(&url),
             skip_conditions: vec![SkipIf::FileTagRelationship(Tag {
                 name: url.clone(),

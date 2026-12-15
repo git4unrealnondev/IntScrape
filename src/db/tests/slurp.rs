@@ -75,7 +75,10 @@ async fn target_jobs(db: &TursoDatabase) -> Vec<(String, u64, Option<String>, Op
     let conn = db.connect().unwrap();
     let mut rows = conn
         .query(
-            "SELECT site, priority, recreation, user_data FROM Jobs ORDER BY id;",
+            // The target boots with its own auto-registered vacuum job;
+            // these tests assert what the slurp copied, so exclude it.
+            "SELECT site, priority, recreation, user_data FROM Jobs \
+             WHERE site != 'SYSTEM_VACUUM' ORDER BY id;",
             (),
         )
         .await

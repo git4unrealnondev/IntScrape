@@ -78,6 +78,15 @@ const ACCUMULATOR_DRAIN_SIZE: usize = 256;
 /// behavior of dropping the job once a listing is confirmed exhausted.
 const DROP_ON_EXHAUSTED_LISTING_SETTING: &str = "SYSTEM_drop_on_exhausted_listing";
 
+/// Whether a job whose URL returned 404 on every attempt is dropped
+/// (removed) instead of kept for the next boot: either the global
+/// setting says drop everything, or the plugin marked this job
+/// `drop_on_404` when it emitted it from `url_dump` (chan thread jobs
+/// do; catalog/listing jobs don't).
+fn should_drop_exhausted_404(global_drop: bool, job_drop_on_404: bool) -> bool {
+    global_drop || job_drop_on_404
+}
+
 /// Buffers a file's tag list into the per-page flush batch.
 ///
 /// This MUST merge (entry + append), never overwrite: the same physical file
@@ -650,6 +659,7 @@ impl Scraper {
                 .contains_key(shared_types::helpers::CSV_IMPORT);
 
         let default_scraper_data = ScraperDataReturn {
+            drop_on_404: false,
             job,
             skip_conditions: vec![],
         };
@@ -833,12 +843,18 @@ impl Scraper {
                     TextDownload::Success(text, source_url) => (text, source_url),
                     TextDownload::NotFound => {
                         // A 404 on every attempt means a paginated listing has
-                        // been walked to its end. By default we KEEP the job so
+                        // been walked to its end, or a one-shot URL (thread
+                        // page) is gone for good. By default we KEEP the job so
                         // nothing already committed is silently dropped when the
-                        // retries run out; it simply re-walks next boot. Setting
-                        // SYSTEM_drop_on_exhausted_listing to a truthy value
-                        // restores the old behavior of dropping the job here.
-                        if drop_on_exhausted_listing {
+                        // retries run out; it simply re-walks next boot. The
+                        // job is dropped when the global
+                        // SYSTEM_drop_on_exhausted_listing setting is truthy, or
+                        // when the plugin marked this job drop_on_404 at dump
+                        // time (chan: deleted threads drop, catalogs keep).
+                        if should_drop_exhausted_404(
+                            drop_on_exhausted_listing,
+                            scrap_data.drop_on_404,
+                        ) {
                             log::warn!(
                                 "Worker: {} JobId: {} -- STOPPING JOB because the url {param_url} returned 404 on all {} attempts.",
                                 plugin_name,

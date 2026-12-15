@@ -28,6 +28,7 @@ fn test_versioned_comments_parsing() {
     user_data.insert("comments_post_id".into(), "p55".into());
     user_data.insert("comments_limit_to".into(), "p55_1781124000".into());
     let data = ScraperDataReturn {
+        drop_on_404: false,
         job: PluginJob {
             site: "pawchive".into(),
             param: vec![],
@@ -59,6 +60,7 @@ fn test_versioned_comments_parsing() {
 fn test_post_list_parsing_and_user_relations() {
     let json = r#"[{"id":"173999717","user":"35150295","service":"patreon","title":"Happy Halloween from Mina","content":"<p>Hello everybody!</p>","embed":{},"shared_file":false,"added":"2026-11-01T11:00:00","published":"2026-10-31T22:13:14","edited":"2026-10-31T22:13:14","file":{"name":"still.jpg","path":"/2be/37/be375f6e69c06c71.jpg"},"attachments":[{"name":"still.jpg","path":"/2be/37/be375f6e69c06c71.jpg"}],"poll":null,"captions":null,"tags":null}]"#;
     let data = ScraperDataReturn {
+        drop_on_404: false,
         job: PluginJob {
             site: "pawchive".into(),
             param: vec![ScraperParam::Url(shared_types::Url {
@@ -109,6 +111,7 @@ fn test_profile_page_parsing() {
     user_data.insert("pawchive_profile_user_id".into(), "35150295".into());
     user_data.insert("pawchive_profile_service".into(), "patreon".into());
     let data = ScraperDataReturn {
+        drop_on_404: false,
         job: PluginJob {
             site: "pawchive".into(),
             param: vec![],

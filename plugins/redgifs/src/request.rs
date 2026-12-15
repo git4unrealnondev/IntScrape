@@ -125,6 +125,7 @@ pub fn job_for_gallery(gallery: &str, skip_conditions: Vec<SkipIf>) -> ScraperDa
     user_data.insert(key::GALLERY.to_string(), gallery.to_string());
 
     ScraperDataReturn {
+        drop_on_404: false,
         job: job_for(PageKind::Gallery, user_data),
         skip_conditions,
     }
@@ -141,6 +142,7 @@ pub fn job_for_next_page(
     user_data.insert(key::PAGE.to_string(), page.to_string());
 
     ScraperDataReturn {
+        drop_on_404: false,
         job: job_for(kind, user_data),
         skip_conditions: Vec::new(),
     }

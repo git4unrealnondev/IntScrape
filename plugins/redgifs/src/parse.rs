@@ -224,6 +224,7 @@ pub fn gallery_jobs(gifs: &[&json::JsonValue], options: &Options) -> Vec<Scraper
         };
 
         out.push(ScraperDataReturn {
+            drop_on_404: false,
             job: crate::request::job_for_gallery(&gal, Vec::new()).job,
             skip_conditions,
         });

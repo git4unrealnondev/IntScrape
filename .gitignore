@@ -12,6 +12,8 @@ compiled_plugins
 thumbnail
 thumbnails*
 *.sh
+!scripts/build-images.sh
 dumpster*
 /tor-serve
 **models
+scripts

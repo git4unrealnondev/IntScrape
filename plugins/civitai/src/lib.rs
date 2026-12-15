@@ -326,6 +326,7 @@ pub fn url_dump_impl(
             })];
 
             out.push(ScraperDataReturn {
+                drop_on_404: false,
                 job,
                 ..Default::default()
             });

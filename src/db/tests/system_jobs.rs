@@ -571,3 +571,97 @@ async fn import_checkpoint_truncates_the_wal() {
         "TRUNCATE should shrink the WAL: {before} -> {after}"
     );
 }
+
+async fn pragma_i64(db: &TursoDatabase, name: &str) -> i64 {
+    let conn = db.connect().unwrap();
+    let mut rows = conn.query(&format!("PRAGMA {name};"), ()).await.unwrap();
+    match rows.next().await.unwrap() {
+        Some(row) => row.get::<i64>(0).unwrap_or(-1),
+        None => -1,
+    }
+}
+
+/// Builds a bloated scratch table: many live pages, then deletes every row.
+/// Turso keeps the pages in the file (freelist_count is a stub returning 0),
+/// so page_count is the bloat signal. Returns the live page count.
+async fn bloat(db: &TursoDatabase) -> i64 {
+    let conn = db.connect().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS scratch(x TEXT); \
+         WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n < 20000) \
+         INSERT INTO scratch SELECT printf('%.200c', 'x') FROM c;",
+    )
+    .await
+    .unwrap();
+    let pages_full = pragma_i64(db, "page_count").await;
+    conn.execute_batch("DELETE FROM scratch;").await.unwrap();
+    pages_full
+}
+
+fn vacuum_job() -> DbJobsObj {
+    DbJobsObj {
+        id: 4242,
+        isrunning: true,
+        config: shared_types::PluginJob {
+            site: SYSTEM_VACUUM_SITE.to_string(),
+            ..Default::default()
+        },
+    }
+}
+
+#[tokio::test]
+async fn vacuum_offline_reclaims_bloated_pages() {
+    let (db, dir) = new_test_db().await;
+    let pages_full = bloat(&db).await;
+    assert!(pages_full > 100);
+
+    // Refuses while IPC is in flight (checked before touching the pool).
+    db.ipc_task_started();
+    assert!(
+        db.vacuum_offline().await.is_err(),
+        "must refuse while IPC is in flight"
+    );
+    db.ipc_task_finished();
+
+    // Simulate the supported use: daemon stopped, fresh instance owns the
+    // file (in-process vacuum on a pooled instance hits Turso's MVCC
+    // table-version restriction).
+    let db_path = dir.path().join("system_jobs.db");
+    let before = pragma_i64(&db, "page_count").await;
+    drop(db);
+    let db = TursoDatabase::new_with_exit(
+        &db_path,
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    )
+    .await;
+    let (pages_before, pages_after) = db.vacuum_offline().await.unwrap();
+    assert!(pages_before >= before);
+    assert!(
+        pages_after < pages_full / 2,
+        "offline vacuum must reclaim most bloated pages ({pages_before} -> {pages_after}, was {pages_full})"
+    );
+}
+
+#[tokio::test]
+async fn vacuum_job_registers_once_and_runs_when_idle() {
+    let (db, _dir) = new_test_db().await;
+    // Boot registration already happened in new_test_db; repeating is a no-op.
+    db.ensure_vacuum_job().await;
+    let registered = db
+        .jobs_get_all()
+        .await
+        .iter()
+        .filter(|job| job.config.site == SYSTEM_VACUUM_SITE)
+        .count();
+    assert_eq!(registered, 1);
+
+    // Idle: the job checkpoints and succeeds. (Page counts move around
+    // under MVCC log folding, so only success is asserted here; actual
+    // shrinkage is covered by the offline test.)
+    assert!(db.run_system_job(&vacuum_job()).await);
+
+    // Busy (simulated in-flight IPC): defers, still succeeds (reschedules).
+    db.ipc_task_started();
+    assert!(db.run_system_job(&vacuum_job()).await);
+    db.ipc_task_finished();
+}

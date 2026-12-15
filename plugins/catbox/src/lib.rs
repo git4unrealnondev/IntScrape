@@ -242,6 +242,7 @@ fn on_regex_impl(
     CallbackReturn {
         tags: HashSet::new(),
         jobs: HashSet::from([ScraperDataReturn {
+            drop_on_404: false,
             job: queued_job(site, matched),
             skip_conditions: vec![],
         }]),
@@ -367,6 +368,7 @@ pub fn url_dump_impl(data: &ScraperDataReturn) -> Vec<ScraperDataReturn> {
                 SITE_FILE
             };
             out.push(ScraperDataReturn {
+                drop_on_404: false,
                 job: queued_job(site, matched),
                 skip_conditions: vec![],
             });

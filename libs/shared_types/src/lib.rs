@@ -669,6 +669,12 @@ pub struct DbJobsObj {
 pub struct ScraperDataReturn {
     pub job: PluginJob,
     pub skip_conditions: Vec<SkipIf>,
+    /// The plugin's per-job call: remove this job when its URL returns
+    /// 404 on every attempt (e.g. a deleted thread page), instead of the
+    /// host default of keeping it for the next boot. Set by the plugin
+    /// when it emits the job from `url_dump` (catalog-emitted thread
+    /// jobs set it; catalog/listing jobs leave it false).
+    pub drop_on_404: bool,
 }
 
 #[derive(

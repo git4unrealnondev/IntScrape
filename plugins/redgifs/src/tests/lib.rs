@@ -7,6 +7,7 @@ use super::*;
 
 fn job(params: Vec<shared_types::ScraperParam>) -> ScraperDataReturn {
     ScraperDataReturn {
+        drop_on_404: false,
         job: shared_types::PluginJob {
             site: request::SITE.to_string(),
             param: params,
@@ -98,6 +99,7 @@ fn url_dump_passes_a_continuation_through_unchanged() {
     user_data.insert(key::PAGE.to_string(), "4".to_string());
 
     let out = url_dump_impl(&ScraperDataReturn {
+        drop_on_404: false,
         job: shared_types::PluginJob {
             site: request::SITE.to_string(),
             user_data,

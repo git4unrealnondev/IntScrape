@@ -65,6 +65,7 @@ fn test_booru_org_subdomain_switching() {
     );
 
     let zoo_data = ScraperDataReturn {
+        drop_on_404: false,
         job: PluginJob {
             site: "zoo.booru.org".into(),
             param: vec![ScraperParam::Normal("antlers".into())],
@@ -117,6 +118,7 @@ fn test_booru_org_subdomain_switching() {
 #[test]
 fn test_zoo_antlers_search() {
     let zoo_data = ScraperDataReturn {
+        drop_on_404: false,
         job: PluginJob {
             site: "zoo.booru.org".into(),
             param: vec![ScraperParam::Normal("antlers".into())],
@@ -173,6 +175,7 @@ fn test_build_url_per_site() {
 fn test_parse_tbib_json_response() {
     let body = r#"[{"directory":1836,"hash":"46c6e67de789689d45e79e4434d07de3","height":4093,"id":29004462,"image":"3d7e6d2ec119d121823990f768b3bf026b0ec34d.jpg","change":1795979471,"owner":"anonymous","parent_id":0,"rating":"explicit","sample":true,"tags":"absurd_res anthro felis artist:someone","width":2894}]"#;
     let data = ScraperDataReturn {
+        drop_on_404: false,
         job: PluginJob {
             site: "booru.org".into(),
             ..Default::default()
@@ -219,6 +222,7 @@ fn test_parse_tbib_json_response() {
 fn test_parse_moebooru_json_response() {
     let body = r#"[{"id":1273366,"tags":"cameltoe ryo_(botsugo)","created_at":1795978125,"updated_at":1795978125,"change":6574674,"source":"https://www.pixiv.net/artworks/150506974","md5":"6181f529a8cee739d650adaf6a28721d","file_url":"https://files.yande.re/image/6181f529a8cee739d650adaf6a28721d/test.jpg","rating":"q","parent_id":null}]"#;
     let data = ScraperDataReturn {
+        drop_on_404: false,
         job: PluginJob {
             site: "yande.re".into(),
             ..Default::default()
