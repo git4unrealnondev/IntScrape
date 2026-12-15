@@ -38,7 +38,10 @@
 //! `lib.rs`: for each pool version there is a `<Site>_Pool_Timestamp` tag
 //! (`<pool_id>_<updated_ts>`), and `Parents` rows limited to it carrying
 //! `<Site>_Pool_Position` tags (name = index) related to
-//! `<Site>_Post_Id` tags, plus `<Site>_Pool_Name`. Resolving a pool is
+//! `<Site>_Post_Id` tags, plus `<Site>_Pool_Name`. Pools ingested by
+//! very old versions instead limit their position rows to the plain
+//! `<Site>_Pool_Id` tag (no timestamp version); those are read too, with
+//! a timestamp version always winning when both exist. Resolving a pool is
 //! three bulk client calls: parents for the latest version tag, tag rows,
 //! then files for the post tags. Only locally downloaded files are
 //! returned.
@@ -161,20 +164,74 @@ fn latest_versions(tags: &HashMap<u64, Tag>) -> Vec<PoolVersion> {
 /// Latest pool versions for one site, or empty when the site has never
 /// been ingested (no Pool_Timestamp namespace yet).
 fn site_versions(site: &Site) -> Vec<PoolVersion> {
+    let mut versions = Vec::new();
     let namespace = nsobjplg(&NsIdent::PoolTimestamp, site).name;
+    if let Ok(Some(namespace_id)) = client::namespace_get(namespace)
+        && let Ok(tag_ids) = client::get_tag_ids_namespace_id(namespace_id)
+        && !tag_ids.is_empty()
+        && let Ok(tags) = client::get_tag_id_bulk(tag_ids)
+    {
+        versions = latest_versions(&tags);
+    }
+    add_legacy_versions(&mut versions, site);
+    versions
+}
+
+/// Appends legacy-scheme pools (position rows limited to the plain
+/// Pool_Id tag, from before Pool_Timestamp versioning) that have no
+/// timestamp version. Only Pool_Id tags actually used as Parents limits
+/// count — Pool_Id tags merely referenced on files (recorded by post
+/// parsing) are not ingested pools.
+fn add_legacy_versions(versions: &mut Vec<PoolVersion>, site: &Site) {
+    let namespace = nsobjplg(&NsIdent::PoolId, site).name;
     let Ok(Some(namespace_id)) = client::namespace_get(namespace) else {
-        return Vec::new();
+        return;
     };
     let Ok(tag_ids) = client::get_tag_ids_namespace_id(namespace_id) else {
-        return Vec::new();
+        return;
     };
     if tag_ids.is_empty() {
-        return Vec::new();
+        return;
+    }
+    let Ok(present) = client::tag_parent_limit_ids(tag_ids.clone()) else {
+        return;
+    };
+    if present.is_empty() {
+        return;
     }
     let Ok(tags) = client::get_tag_id_bulk(tag_ids) else {
-        return Vec::new();
+        return;
     };
-    latest_versions(&tags)
+    let existing: HashSet<&str> = versions.iter().map(|v| v.pool_id.as_str()).collect();
+    versions.extend(legacy_pool_versions(&tags, &present, &existing));
+    versions.sort_by(|a, b| {
+        b.updated_ts
+            .cmp(&a.updated_ts)
+            .then_with(|| a.pool_id.cmp(&b.pool_id))
+    });
+}
+
+/// Legacy-scheme versions from Pool_Id tag rows: only tags actually used
+/// as Parents limits (`present`) with numeric names not already covered
+/// by a timestamp version.
+fn legacy_pool_versions(
+    pool_id_tags: &HashMap<u64, Tag>,
+    present: &HashSet<u64>,
+    existing: &HashSet<&str>,
+) -> Vec<PoolVersion> {
+    pool_id_tags
+        .iter()
+        .filter(|(tag_id, tag)| {
+            present.contains(tag_id)
+                && tag.name.parse::<u64>().is_ok()
+                && !existing.contains(tag.name.as_str())
+        })
+        .map(|(tag_id, tag)| PoolVersion {
+            pool_id: tag.name.clone(),
+            updated_ts: i64::MIN,
+            timestamp_tag_id: *tag_id,
+        })
+        .collect()
 }
 
 #[derive(Default)]
@@ -213,6 +270,24 @@ fn pool_rows(site: &Site, timestamp_tag_id: u64) -> PoolRows {
             }
         } else if tag.namespace.name == name_ns && rows.name.is_none() {
             rows.name = Some(tag.name.clone());
+        }
+    }
+    if rows.name.is_none()
+        && let Ok(relates) = client::tag_parents_for_relate(timestamp_tag_id)
+    {
+        // Legacy pools: Pool_Name rows relate to the Pool_Id tag with no
+        // limit, so they don't show up in the for_limit pass above (for
+        // legacy versions the limit tag IS the Pool_Id tag).
+        let ids: HashSet<u64> = relates
+            .iter()
+            .flat_map(|(tag_id, relate_tag_id, _)| [*tag_id, *relate_tag_id])
+            .collect();
+        if let Ok(tagmap) = client::get_tag_id_bulk(ids) {
+            rows.name = relates
+                .iter()
+                .filter_map(|(tag_id, _, _)| tagmap.get(tag_id))
+                .find(|tag| tag.namespace.name == name_ns)
+                .map(|tag| tag.name.clone());
         }
     }
     rows.entries.sort();
@@ -435,6 +510,7 @@ fn file_collections_impl(
             let children_ns = nsobjplg(&NsIdent::Children, &site).name;
             let position_ns = nsobjplg(&NsIdent::PoolPosition, &site).name;
             let timestamp_ns = nsobjplg(&NsIdent::PoolTimestamp, &site).name;
+            let pool_id_ns = nsobjplg(&NsIdent::PoolId, &site).name;
 
             let names_in = |ns: &str| -> Vec<String> {
                 parents
@@ -456,18 +532,29 @@ fn file_collections_impl(
                 ) else {
                     continue;
                 };
-                if tag.namespace.name != position_ns
-                    || limit_tag.namespace.name != timestamp_ns
-                {
+                if tag.namespace.name != position_ns {
                     continue;
                 }
-                let Some((pool_id, updated)) = limit_tag.name.rsplit_once('_') else {
+                // Current pools limit to a Pool_Timestamp version tag;
+                // older pools limit to the plain Pool_Id tag. A
+                // timestamp version always wins over the legacy rows.
+                let (pool_id, updated_ts) = if limit_tag.namespace.name == timestamp_ns {
+                    let Some((prefix, updated)) = limit_tag.name.rsplit_once('_') else {
+                        continue;
+                    };
+                    let Ok(ts) = updated.parse::<i64>() else {
+                        continue;
+                    };
+                    (prefix.to_string(), ts)
+                } else if limit_tag.namespace.name == pool_id_ns {
+                    if limit_tag.name.parse::<u64>().is_err() {
+                        continue;
+                    }
+                    (limit_tag.name.clone(), i64::MIN)
+                } else {
                     continue;
                 };
-                let Ok(updated_ts) = updated.parse::<i64>() else {
-                    continue;
-                };
-                let entry = pools.entry(pool_id.to_string()).or_insert((i64::MIN, 0));
+                let entry = pools.entry(pool_id).or_insert((i64::MIN, 0));
                 if updated_ts > entry.0 {
                     *entry = (updated_ts, *limit_tag_id);
                 }
@@ -610,6 +697,172 @@ fn pool_page_impl(input: &CallbackInfoInput) -> HashMap<String, CallbackCustomDa
         ),
     );
     map
+}
+
+/// Pool ids referenced by downloaded files but with no ingested
+/// Pool_Timestamp version, ascending numeric. Referenced ids come from
+/// the `<Site>_Pool_Id` tags post parsing now records on files.
+fn missing_pool_ids(
+    referenced: &HashSet<String>,
+    ingested: &HashSet<String>,
+) -> Vec<u64> {
+    let mut missing: Vec<u64> = referenced
+        .difference(ingested)
+        .filter_map(|id| id.parse::<u64>().ok())
+        .collect();
+    missing.sort_unstable();
+    missing.dedup();
+    missing
+}
+
+/// Pool ids referenced on files for one site.
+fn referenced_pool_ids(site: &Site) -> HashSet<String> {
+    let namespace = nsobjplg(&NsIdent::PoolId, site).name;
+    let Ok(Some(namespace_id)) = client::namespace_get(namespace) else {
+        return Default::default();
+    };
+    let Ok(tag_ids) = client::get_tag_ids_namespace_id(namespace_id) else {
+        return Default::default();
+    };
+    if tag_ids.is_empty() {
+        return Default::default();
+    }
+    let Ok(tags) = client::get_tag_id_bulk(tag_ids) else {
+        return Default::default();
+    };
+    tags.values().map(|tag| tag.name.clone()).collect()
+}
+
+/// Sites whose pools may be fetched from the web. E6AI shut down: its
+/// historical DB pools stay browsable, but nothing reaches out to it.
+fn pool_fetch_enabled(site: &Site) -> bool {
+    !matches!(site, Site::E6AI)
+}
+
+/// On-start pool maintenance, once per process (the host invokes
+/// `on_start` once per site entry sharing this library):
+///
+/// 1. Migrate legacy queued pool jobs: jobs queued before the DB gate
+///    existed fetch `pools.json` for pools already ingested (wasted site
+///    reach, ending in the parser's already-seen NOTHING stop). Those
+///    are removed; genuinely missing pools are kept and noted so post
+///    parses don't queue duplicates. E6AI pool jobs are always removed
+///    (the site shut down; no web reachout), other sites only when
+///    their `PLUGIN_<SITE>_PoolTimestamp_ShouldRun` setting is enabled.
+/// 2. For enabled sites, diff referenced pool ids against ingested
+///    Pool_Timestamp versions in the DB and queue a
+///    `pools.json?search[id]=…` job through the job system for every
+///    missing pool.
+pub(crate) fn on_start_missing_pool_check() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let queued_jobs = client::jobs_get_all().unwrap_or_default();
+    for site in all_sites() {
+        let shutdown = !pool_fetch_enabled(&site);
+        if !shutdown {
+            let key = format!("PLUGIN_{site}_PoolTimestamp_ShouldRun");
+            if !super::csv_import::setting_enabled(&key).unwrap_or(false) {
+                continue;
+            }
+        }
+        migrate_legacy_pool_jobs(&site, &queued_jobs);
+        if !shutdown {
+            if let Err(error) = queue_missing_pools(&site) {
+                let _ = client::log_silent(format!(
+                    "e6 pool timestamp check {site}: failed: {error}"
+                ));
+            }
+        }
+    }
+}
+
+/// Pool id from a queued `pools.json?search[id]=…` job URL (either the
+/// raw or percent-encoded bracket spelling), if this URL is one.
+fn pool_job_pool_id(url: &str) -> Option<u64> {
+    let marker = ["search[id]=", "search%5Bid%5D="]
+        .iter()
+        .find_map(|marker| url.split_once(marker).map(|(_, rest)| rest))?;
+    let digits: String = marker.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+/// Removes queued pool jobs that the DB gate would never queue today:
+/// pools already ingested (timestamp or legacy scheme), and every
+/// E6AI pool job regardless. Jobs still needed are kept and noted in
+/// the known set so post parses don't queue duplicates alongside them.
+/// Running jobs are left alone.
+fn migrate_legacy_pool_jobs(site: &Site, jobs: &[shared_types::DbJobsObj]) {
+    let mut removed = 0u64;
+    let mut kept = 0u64;
+    for job in jobs {
+        if job.isrunning {
+            continue;
+        }
+        if Site::from_job_site(&job.config.site).to_string() != site.to_string() {
+            continue;
+        }
+        let [shared_types::ScraperParam::Url(url)] = job.config.param.as_slice() else {
+            continue;
+        };
+        let Some(pool_id) = pool_job_pool_id(&url.url) else {
+            continue;
+        };
+        if !pool_fetch_enabled(site) || super::pool_known_ingested(site, pool_id) {
+            if client::jobs_remove(job.clone()).unwrap_or(false) {
+                removed += 1;
+            }
+        } else {
+            super::note_pool_known(site, pool_id);
+            kept += 1;
+        }
+    }
+    if removed > 0 || kept > 0 {
+        let _ = client::log_silent(format!(
+            "e6 legacy pool job migration {site}: removed {removed} redundant \
+             pool jobs, kept {kept} needed pool jobs"
+        ));
+    }
+}
+
+fn queue_missing_pools(site: &Site) -> Result<(), Box<dyn std::error::Error>> {
+    let missing = missing_pool_ids(
+        &referenced_pool_ids(site),
+        &super::db_ingested_pool_ids(site),
+    );
+    let mut queued = 0u64;
+    for pool_id in missing {
+        if super::pool_known_ingested(site, pool_id) {
+            continue;
+        }
+        super::note_pool_known(site, pool_id);
+        let url = format!(
+            "https://{}/pools.json?search[id]={}",
+            site.host(),
+            pool_id
+        );
+        client::jobs_add_single(shared_types::PluginJob {
+            time: 0,
+            reptime: 0,
+            priority: shared_types::DEFAULT_PRIORITY - 2,
+            site: site.to_string(),
+            param: vec![shared_types::ScraperParam::Url(
+                shared_types::Url {
+                    url,
+                    ..Default::default()
+                },
+            )],
+            user_data: Default::default(),
+            recreation: None,
+        })?;
+        queued += 1;
+    }
+    let _ = client::log_silent(format!(
+        "e6 pool timestamp check {site}: queued {queued} pool fetches"
+    ));
+    Ok(())
 }
 
 macro_rules! pool_callback {

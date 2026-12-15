@@ -278,3 +278,25 @@ fn parses_a_floofgens_post() {
     assert!(names.contains(&("canine".into(), "FloofGens_Species".into())));
     assert!(names.contains(&("https://t.me/comet_yiff".into(), "FloofGens_Sources".into())));
 }
+
+#[test]
+fn ingested_pool_ids_parse_from_timestamp_names() {
+    let ids = ingested_pool_ids_from_names(
+        [
+            "42_1700000000",
+            "42_1700003600",
+            "7_1699990000",
+            "no-underscore-or-number",
+            "9_",
+        ]
+        .into_iter(),
+    );
+    assert_eq!(
+        ids,
+        std::collections::HashSet::from([
+            "42".to_string(),
+            "7".to_string(),
+            "9".to_string()
+        ])
+    );
+}

@@ -58,3 +58,62 @@ fn source_roundtrip() {
     }
     assert!(site_for_source("nope").is_none());
 }
+
+#[test]
+fn missing_pools_are_referenced_minus_ingested() {
+    let referenced: HashSet<String> =
+        HashSet::from(["42".to_string(), "7".to_string(), "9".to_string(), "junk".to_string()]);
+    let ingested: HashSet<String> = HashSet::from(["42".to_string()]);
+    assert_eq!(missing_pool_ids(&referenced, &ingested), vec![7, 9]);
+    assert!(missing_pool_ids(&referenced, &referenced).is_empty());
+}
+
+#[test]
+fn e6ai_pools_are_never_fetched() {
+    assert!(!pool_fetch_enabled(&Site::E6AI));
+    assert!(pool_fetch_enabled(&Site::E6));
+    assert!(pool_fetch_enabled(&Site::Blep));
+}
+
+#[test]
+fn pool_job_urls_parse_pool_ids() {
+    assert_eq!(
+        pool_job_pool_id("https://e621.net/pools.json?search[id]=56050"),
+        Some(56050)
+    );
+    assert_eq!(
+        pool_job_pool_id("https://e621.net/pools.json?search%5Bid%5D=42&page=2"),
+        Some(42)
+    );
+    assert_eq!(pool_job_pool_id("https://e621.net/posts.json?tags=id:1"), None);
+    assert_eq!(pool_job_pool_id("https://e621.net/pools.json"), None);
+    assert_eq!(pool_job_pool_id("https://e621.net/pools.json?search[id]="), None);
+}
+
+#[test]
+fn legacy_versions_only_include_limit_present_uncovered_pools() {
+    let tags: HashMap<u64, Tag> = [
+        (1, "42"),   // legacy-ingested (present as a limit), uncovered
+        (2, "7"),    // referenced only (not present)
+        (3, "9"),    // present but already has a timestamp version
+        (4, "junk"), // present but not numeric
+    ]
+    .into_iter()
+    .map(|(id, name)| {
+        (
+            id,
+            Tag {
+                name: name.to_string(),
+                namespace: shared_types::GenericNamespaceObj::new("E621_Pool_Id", ""),
+            },
+        )
+    })
+    .collect();
+    let present: HashSet<u64> = HashSet::from([1, 3, 4]);
+    let existing: HashSet<&str> = HashSet::from(["9"]);
+    let legacy = legacy_pool_versions(&tags, &present, &existing);
+    assert_eq!(legacy.len(), 1);
+    assert_eq!(legacy[0].pool_id, "42");
+    assert_eq!(legacy[0].timestamp_tag_id, 1);
+    assert_eq!(legacy[0].updated_ts, i64::MIN);
+}

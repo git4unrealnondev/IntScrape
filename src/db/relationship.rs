@@ -1114,6 +1114,37 @@ impl TursoDatabase {
         Ok(out)
     }
 
+    /// Subset of `tag_ids` that appear as `limit_to` in Parents.
+    /// Backed by `idx_parents_lim`. Plugins use it to tell ingested
+    /// structures (whose tags other rows limit to, e.g. legacy e6 pools
+    /// limited to their Pool_Id tag) from tags that are merely
+    /// referenced.
+    pub async fn tag_parent_limit_ids(
+        &self,
+        conn: &Connection,
+        tag_ids: &[u64],
+    ) -> Result<HashSet<u64>> {
+        let mut out = HashSet::new();
+        for chunk in tag_ids.chunks(400) {
+            if chunk.is_empty() {
+                continue;
+            }
+            let placeholders: Vec<String> =
+                chunk.iter().enumerate().map(|(i, _)| format!("?{}", i + 1)).collect();
+            let sql = format!(
+                "SELECT DISTINCT limit_to FROM Parents WHERE limit_to IN ({});",
+                placeholders.join(",")
+            );
+            let params: Vec<Value> = chunk.iter().map(|id| Value::from(*id as i64)).collect();
+            let mut rows = conn.query(sql.as_str(), params_from_iter(params)).await?;
+            while let Some(row) = rows.next().await? {
+                let limit_to: i64 = row.get(0)?;
+                out.insert(limit_to as u64);
+            }
+        }
+        Ok(out)
+    }
+
     /// Resolves a tag's id by name + namespace name.
     async fn tag_id_by_name_ns(&self, conn: &Connection, tag: &Tag) -> Result<Option<u64>> {
         let mut rows = conn

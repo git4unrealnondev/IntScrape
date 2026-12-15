@@ -647,6 +647,21 @@ pub fn tag_parents_for_relate_async(
         relate_tag_id,
     ))
 }
+/// Subset of the given tag ids that appear as `limit_to` in Parents.
+#[allow(clippy::too_many_arguments)]
+pub fn tag_parent_limit_ids(
+    tag_ids: HashSet<u64>,
+) -> Result<HashSet<u64>, Box<dyn std::error::Error>> {
+    crate::init_data_request(crate::SupportedDBRequests::TagParentLimitIds(tag_ids))
+}
+/// Subset of the given tag ids that appear as `limit_to` in Parents.
+#[allow(clippy::too_many_arguments)]
+pub fn tag_parent_limit_ids_async(
+    tag_ids: HashSet<u64>,
+) -> impl std::future::Future<Output = Result<HashSet<u64>, Box<dyn std::error::Error + Send + Sync>>>
+{
+    crate::init_data_request_async(crate::SupportedDBRequests::TagParentLimitIds(tag_ids))
+}
 /// Gets file relationships for multiple tags in one IPC request.
 #[allow(clippy::too_many_arguments)]
 pub fn relationship_get_fileid_many(

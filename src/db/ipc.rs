@@ -670,6 +670,21 @@ impl TursoDatabase {
             .unwrap_or_default()
     }
 
+    /// Subset of the given tag ids that appear as `limit_to` in Parents.
+    #[ipc(name = "tag_parent_limit_ids", request = "TagParentLimitIds")]
+    pub async fn ipc_tag_parent_limit_ids(
+        &self,
+        tag_ids: &HashSet<u64>,
+    ) -> HashSet<u64> {
+        let Ok(conn) = self.db.connect() else {
+            return HashSet::new();
+        };
+        let ids: Vec<u64> = tag_ids.iter().copied().collect();
+        self.tag_parent_limit_ids(&conn, &ids)
+            .await
+            .unwrap_or_default()
+    }
+
     /// Gets file relationships for multiple tags in one IPC request.
     #[ipc(
         name = "relationship_get_fileid_many",

@@ -778,6 +778,12 @@ async fn tag_parents_for_limit_returns_only_matching_limit() {
         .unwrap()
         .is_empty());
 
+    let present = db
+        .tag_parent_limit_ids(&conn, &[limit, other_limit, 999_999])
+        .await
+        .unwrap();
+    assert_eq!(present, HashSet::from([limit, other_limit]));
+
     // The relate side finds the same rows from the post tag's side,
     // including the other pool version's row.
     let by_relate = db.tag_parents_for_relate(&conn, post_a).await.unwrap();

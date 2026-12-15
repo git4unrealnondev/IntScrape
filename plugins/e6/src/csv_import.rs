@@ -74,7 +74,7 @@ fn setting_param(key: &str) -> Result<Option<String>, Box<dyn Error>> {
 
 /// Accepts the usual truthy spellings, so `true` typed in the webui settings
 /// editor works just like `True`.
-fn setting_enabled(key: &str) -> Result<bool, Box<dyn Error>> {
+pub(crate) fn setting_enabled(key: &str) -> Result<bool, Box<dyn Error>> {
     Ok(matches!(
         setting_param(key)?.as_deref().map(str::trim),
         Some(value)

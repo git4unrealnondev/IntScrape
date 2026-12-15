@@ -61,6 +61,128 @@ impl fmt::Display for Site {
     }
 }
 
+/// Whether a pool needs downloading is decided from the DB before
+/// queueing: a pool with any `<Site>_Pool_Timestamp` tag
+/// (`{pool_id}_{updated_ts}`) in the DB has been ingested, so post parses
+/// must not queue another `pools.json?search[id]=...` fetch for it. (This
+/// used to enqueue unconditionally; the parser's already-seen version
+/// check only runs after the host has fetched the response, so a
+/// 1,000-post pool queued ~1,000 site fetches per bulk run.)
+///
+/// Tradeoff: site-side pool updates are not re-discovered through post
+/// parses once a version is ingested. Direct `pools.json` jobs still run
+/// the parser's version check and can update membership.
+const POOL_DB_SCAN_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Pool ids with a timestamp tag, parsed from tag names like `42_1700000000`.
+fn ingested_pool_ids_from_names<'a>(names: impl Iterator<Item = &'a str>) -> std::collections::HashSet<String> {
+    names
+        .filter_map(|name| name.rsplit_once('_').map(|(pool_id, _)| pool_id.to_string()))
+        .collect()
+}
+
+/// Pool ids ever ingested for one site, read from the DB. Empty on any
+/// lookup failure (fail-open: queue the fetch, as before).
+fn db_ingested_pool_ids(site: &Site) -> std::collections::HashSet<String> {
+    let mut ingested: std::collections::HashSet<String> = Default::default();
+
+    // Current scheme: `{pool_id}_{updated_ts}` Pool_Timestamp tags.
+    let namespace = nsobjplg(&NsIdent::PoolTimestamp, site).name;
+    if let Ok(Some(namespace_id)) = client::namespace_get(namespace)
+        && let Ok(tag_ids) = client::get_tag_ids_namespace_id(namespace_id)
+        && !tag_ids.is_empty()
+        && let Ok(tags) = client::get_tag_id_bulk(tag_ids)
+    {
+        ingested.extend(ingested_pool_ids_from_names(
+            tags.values().map(|tag| tag.name.as_str()),
+        ));
+    }
+
+    // Legacy scheme (pre-timestamp ingests): position rows were limited
+    // to the plain Pool_Id tag itself. A Pool_Id tag only counts as
+    // ingested when Parents rows actually limit to it — mere reference
+    // (file tags recorded by post parsing) does not.
+    let pool_id_namespace = nsobjplg(&NsIdent::PoolId, site).name;
+    if let Ok(Some(namespace_id)) = client::namespace_get(pool_id_namespace)
+        && let Ok(tag_ids) = client::get_tag_ids_namespace_id(namespace_id)
+        && !tag_ids.is_empty()
+        && let Ok(present) = client::tag_parent_limit_ids(tag_ids.clone())
+        && !present.is_empty()
+        && let Ok(tags) = client::get_tag_id_bulk(tag_ids)
+    {
+        for tag_id in present {
+            if let Some(tag) = tags.get(&tag_id) {
+                ingested.insert(tag.name.clone());
+            }
+        }
+    }
+
+    ingested
+}
+
+/// Known-ingested pools per site plus when each site's DB scan last ran.
+/// The scan is cached briefly so a bulk run doesn't rescan the namespace
+/// per post; pools noted at queue/fetch time join the set immediately.
+#[derive(Default)]
+struct PoolKnownState {
+    known: std::collections::HashMap<(String, String), ()>,
+    scanned_at: std::collections::HashMap<String, std::time::Instant>,
+}
+
+fn pool_known_state() -> &'static std::sync::Mutex<PoolKnownState> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<PoolKnownState>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(PoolKnownState::default()))
+}
+
+/// True when the DB already has this pool (any ingested version), so the
+/// fetch would be redundant.
+fn pool_known_ingested(site: &Site, pool_id: u64) -> bool {
+    let site_key = site.to_string();
+    let key = (site_key.clone(), pool_id.to_string());
+    let needs_scan = {
+        let state = pool_known_state()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.known.contains_key(&key) {
+            return true;
+        }
+        state
+            .scanned_at
+            .get(&site_key)
+            .is_none_or(|at| at.elapsed() >= POOL_DB_SCAN_TTL)
+    };
+    if needs_scan {
+        let ingested = db_ingested_pool_ids(site);
+        let mut state = pool_known_state()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for pool_id in &ingested {
+            state
+                .known
+                .insert((site_key.clone(), pool_id.clone()), ());
+        }
+        state
+            .scanned_at
+            .insert(site_key, std::time::Instant::now());
+    }
+    let state = pool_known_state()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    state.known.contains_key(&key)
+}
+
+/// Records a pool as queued/fetched so later post parses skip it without
+/// waiting for the next DB scan.
+fn note_pool_known(site: &Site, pool_id: u64) {
+    let mut state = pool_known_state()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    state
+        .known
+        .insert((site.to_string(), pool_id.to_string()), ());
+}
+
 impl Site {
     /// Resolves a job's `site` field to a site. Anything that is not
     /// explicitly `e621` or `blep` falls back to `E6AI`, matching the
@@ -271,6 +393,7 @@ fn get_plugin_info_impl() -> Vec<shared_types::Plugin> {
 #[unsafe(no_mangle)]
 pub fn on_start() {
     csv_import::run();
+    pools::on_start_missing_pool_check();
 }
 
 #[unsafe(no_mangle)]
@@ -641,9 +764,31 @@ pub fn parser_call_impl(
                 }
 
                 for pool in post["pools"].members() {
-                    if let Some(pool_id) = pool.as_u64()
-                        && recursion
+                    let Some(pool_id) = pool.as_u64() else {
+                        continue;
+                    };
+                    // Record membership on the file itself: the on_start
+                    // pool-timestamp check enumerates referenced pools
+                    // from these tags (the DB otherwise only learns a
+                    // pool id from the pools.json response).
+                    tag_vec.push(PluginTag {
+                        tag: Tag {
+                            name: pool_id.to_string(),
+                            namespace: nsobjplg(&NsIdent::PoolId, &site),
+                        },
+                        ..Default::default()
+                    });
+                    // Queue the fetch only when the DB has no
+                    // Pool_Timestamp for this pool yet (see
+                    // `pool_known_ingested`); the parser's already-seen
+                    // version check remains as backstop. E6AI is shut
+                    // down: record membership locally but never reach
+                    // out to the site for its pools.
+                    if recursion
+                        && !matches!(site, Site::E6AI)
+                        && !pool_known_ingested(&site, pool_id)
                     {
+                        note_pool_known(&site, pool_id);
                         let parse_url =
                             format!("https://{}/pools.json?search[id]={}", site.host(), pool_id);
                         jobs.insert(ScraperDataReturn {
@@ -783,6 +928,10 @@ pub fn parser_call_impl(
                         name: format!("{}_{}", pool_id, pool_updated),
                         namespace: nsobjplg(&NsIdent::PoolTimestamp, &site),
                     };
+
+                    // A fetch just happened (however it was queued): start
+                    // its freshness window so post parses don't re-queue it.
+                    note_pool_known(&site, pool_id);
 
                     // Skip pools we've already ingested at this version. Re-emitting
                     // pool position/metadata tags for unchanged pools creates a large
