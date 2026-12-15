@@ -743,6 +743,19 @@ pub fn parser_call_impl(
                         namespace: nsobjplg(&NsIdent::PoolTimestamp, &site),
                     };
 
+                    // Skip pools we've already ingested at this version. Re-emitting
+                    // pool position/metadata tags for unchanged pools creates a large
+                    // amount of unnecessary DB/index work in production.
+                    let already_seen = client::tags_by_exact_name(pool_id_tag.name.clone())
+                        .ok()
+                        .is_some_and(|rows| {
+                            rows.iter()
+                                .any(|(_, ns, _)| ns == &pool_id_tag.namespace.name)
+                        });
+                    if already_seen {
+                        continue;
+                    }
+
                     let pool_id = Tag {
                         name: pool_id.to_string(),
                         namespace: nsobjplg(&NsIdent::PoolId, &site),

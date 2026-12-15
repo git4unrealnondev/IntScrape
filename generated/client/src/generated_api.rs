@@ -221,6 +221,52 @@ pub fn get_file_hashes_all_async() -> impl std::future::Future<
 > {
     crate::init_data_request_async(crate::SupportedDBRequests::GetAllFileHashes())
 }
+/// Gets one keyset-paginated page of packed `(file_id, digest)` rows for a
+/// single algorithm, ordered by digest.
+///
+/// Streaming companion to `get_file_hashes_all` for callers that only need
+/// one algorithm (e.g. the image-dedup plugin's in-memory digest index):
+/// the algorithm filter runs at the source (no rows for the other
+/// algorithms cross IPC) and rows are packed into parallel arrays instead
+/// of per-row tuples/Strings. `after_digest` is the last digest of the
+/// previous page (`None` for the first); an empty result means the scan is
+/// finished.
+#[allow(clippy::too_many_arguments)]
+pub fn get_file_hashes_algorithm_page(
+    algorithm: String,
+    after_digest: Option<String>,
+    limit: u64,
+) -> Result<FileHashesAlgorithmPage, Box<dyn std::error::Error>> {
+    crate::init_data_request(crate::SupportedDBRequests::GetFileHashesAlgorithmPage(
+        algorithm,
+        after_digest,
+        limit,
+    ))
+}
+/// Gets one keyset-paginated page of packed `(file_id, digest)` rows for a
+/// single algorithm, ordered by digest.
+///
+/// Streaming companion to `get_file_hashes_all` for callers that only need
+/// one algorithm (e.g. the image-dedup plugin's in-memory digest index):
+/// the algorithm filter runs at the source (no rows for the other
+/// algorithms cross IPC) and rows are packed into parallel arrays instead
+/// of per-row tuples/Strings. `after_digest` is the last digest of the
+/// previous page (`None` for the first); an empty result means the scan is
+/// finished.
+#[allow(clippy::too_many_arguments)]
+pub fn get_file_hashes_algorithm_page_async(
+    algorithm: String,
+    after_digest: Option<String>,
+    limit: u64,
+) -> impl std::future::Future<
+    Output = Result<FileHashesAlgorithmPage, Box<dyn std::error::Error + Send + Sync>>,
+> {
+    crate::init_data_request_async(crate::SupportedDBRequests::GetFileHashesAlgorithmPage(
+        algorithm,
+        after_digest,
+        limit,
+    ))
+}
 /// Resolves files by their secondary hashes in one bulk lookup, keyed by
 /// `(algorithm, digest)`. Omits any hash that does not match a known file.
 /// Used by bulk importers (e.g. the e6 CSV dump importer) that attach

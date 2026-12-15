@@ -776,3 +776,97 @@ async fn file_ids_get_size_bytes_null_returns_only_unsized_rows() {
     assert_eq!(null, expected);
     assert_eq!(null.len(), 2, "only the two unsized rows are NULL");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn file_hashes_algorithm_page_streams_one_algorithm_packed() {
+    let (db, _temp_dir) = new_test_db_owned().await;
+    let conn = db.connect().unwrap();
+
+    let files = db
+        .file_add_bulk(
+            &conn,
+            &[
+                test_file(&"A".repeat(128), None),
+                test_file(&"B".repeat(128), None),
+                test_file(&"C".repeat(128), None),
+            ],
+        )
+        .await
+        .unwrap();
+    let ids = sorted_ids(&files);
+    let digests = ["AAAA", "BBBB", "CCCC"];
+    let pairs: Vec<(u64, &str, &str)> = ids
+        .iter()
+        .zip(digests)
+        .map(|(id, d)| (*id, "ImageHash", d))
+        .collect();
+    // Extra MD5 rows must never leak into the ImageHash pages.
+    let md5: Vec<(u64, &str, &str)> = ids
+        .iter()
+        .map(|id| (*id, "MD5", "0123456789abcdef0123456789abcdef"))
+        .collect();
+    db.file_hashes_add_bulk(&conn, &[pairs.as_slice(), md5.as_slice()].concat())
+        .await
+        .unwrap();
+
+    // First page, big limit: exactly the ImageHash rows, digest order.
+    let page = db
+        .file_hashes_algorithm_page(&conn, "ImageHash", None, 100)
+        .await
+        .unwrap();
+    assert_eq!(page.file_ids, ids, "digest order (AAAA,BBBB,CCCC) is file-id order here");
+    assert_eq!(page.digest_lens, vec![4, 4, 4]);
+    assert_eq!(page.digests, b"AAAABBBBCCCC".to_vec());
+
+    // Keyset pagination: a cursor past every digest ends the scan, a cursor
+    // between rows resumes exactly there, and a tiny limit chunks cleanly
+    // with no duplicates or gaps.
+    let empty = db
+        .file_hashes_algorithm_page(&conn, "ImageHash", Some("CCCC".into()), 100)
+        .await
+        .unwrap();
+    assert!(empty.file_ids.is_empty(), "cursor past the last digest");
+
+    let tail = db
+        .file_hashes_algorithm_page(&conn, "ImageHash", Some("AAAA".into()), 100)
+        .await
+        .unwrap();
+    assert_eq!(tail.file_ids, ids[1..].to_vec());
+    assert_eq!(tail.digests, b"BBBBCCCC".to_vec());
+
+    let mut seen: Vec<u64> = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let page = db
+            .file_hashes_algorithm_page(&conn, "ImageHash", cursor.take().as_deref(), 2)
+            .await
+            .unwrap();
+        if page.file_ids.is_empty() {
+            break;
+        }
+        let lens = page.digest_lens.iter().map(|&l| l as usize).collect::<Vec<_>>();
+        let mut off = 0;
+        for (i, len) in lens.iter().enumerate() {
+            let d = &page.digests[off..off + len];
+            off += len;
+            assert_eq!(std::str::from_utf8(d).unwrap(), digests[seen.len()], "row order");
+            seen.push(page.file_ids[i]);
+        }
+        cursor = Some(std::str::from_utf8(&page.digests[off - lens[lens.len() - 1]..off]).unwrap().into());
+    }
+    assert_eq!(seen, ids, "paged scan covers every row exactly once");
+
+    // Unknown algorithm: no rows, not an error.
+    let none = db
+        .file_hashes_algorithm_page(&conn, "SHA1", None, 100)
+        .await
+        .unwrap();
+    assert!(none.file_ids.is_empty());
+
+    // Zero limit: no rows, not an error.
+    let zero = db
+        .file_hashes_algorithm_page(&conn, "ImageHash", None, 0)
+        .await
+        .unwrap();
+    assert!(zero.file_ids.is_empty());
+}

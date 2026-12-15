@@ -2139,7 +2139,23 @@ impl Scraper {
                         HashesSupported::Sha256(_) => Some(sha256_hash.clone()),
                         HashesSupported::Sha512(_) => Some(sha512_hash.clone()),
                         HashesSupported::ImageHash(_) if is_image => {
-                            image_hash_from_path(&processing_file_path)
+                            let h = image_hash_from_path(&processing_file_path);
+                            if let Some(ref digest) = h {
+                                // Push into image-dedup's live in-memory cache (O(1)) so
+                                // new downloads are visible to IPC callers immediately.
+                                let _ = plugin_manager.external_plugin_call(
+                                    &"dedup_add".to_string(),
+                                    &shared_types::CallbackInfoInput {
+                                        vers: 1,
+                                        data_name: vec!["digest".into(), "file_id".into()],
+                                        data: vec![
+                                            shared_types::CallbackCustomDataReturning::String(digest.clone()),
+                                            shared_types::CallbackCustomDataReturning::U64(0),
+                                        ],
+                                    },
+                                );
+                            }
+                            h
                         }
                         HashesSupported::ImageHash(_) => None,
                         //  HashesSupported::IPFSCID(_) | HashesSupported::IPFSCID1(_) => None,

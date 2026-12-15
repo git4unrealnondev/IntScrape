@@ -9,8 +9,8 @@ use std::collections::{HashMap, HashSet};
 
 use shared_types::helpers::collect_namespaces;
 use shared_types::{
-    DbJobsObj, DbSettingsObj, FileAction, FileInternal, FileTagAction, GenericNamespaceObj,
-    PluginJob, SearchObj, Tag, TagParents, TagSearch,
+    DbJobsObj, DbSettingsObj, FileAction, FileHashesAlgorithmPage, FileInternal, FileTagAction,
+    GenericNamespaceObj, PluginJob, SearchObj, Tag, TagParents, TagSearch,
 };
 
 use ipc_macro::export_ipc;
@@ -182,6 +182,39 @@ impl TursoDatabase {
             return Vec::new();
         };
         self.file_hashes_get_all(&conn).await.unwrap_or_default()
+    }
+
+    /// Gets one keyset-paginated page of packed `(file_id, digest)` rows for a
+    /// single algorithm, ordered by digest.
+    ///
+    /// Streaming companion to `get_file_hashes_all` for callers that only need
+    /// one algorithm (e.g. the image-dedup plugin's in-memory digest index):
+    /// the algorithm filter runs at the source (no rows for the other
+    /// algorithms cross IPC) and rows are packed into parallel arrays instead
+    /// of per-row tuples/Strings. `after_digest` is the last digest of the
+    /// previous page (`None` for the first); an empty result means the scan is
+    /// finished.
+    #[ipc(
+        name = "get_file_hashes_algorithm_page",
+        request = "GetFileHashesAlgorithmPage"
+    )]
+    pub async fn ipc_get_file_hashes_algorithm_page(
+        &self,
+        algorithm: &str,
+        after_digest: Option<String>,
+        limit: u64,
+    ) -> FileHashesAlgorithmPage {
+        let Ok(conn) = self.db.connect() else {
+            return FileHashesAlgorithmPage::default();
+        };
+        self.file_hashes_algorithm_page(
+            &conn,
+            algorithm,
+            after_digest.as_deref(),
+            limit as usize,
+        )
+        .await
+        .unwrap_or_default()
     }
 
     /// Resolves files by their secondary hashes in one bulk lookup, keyed by

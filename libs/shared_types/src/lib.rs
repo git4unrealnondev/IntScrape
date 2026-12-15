@@ -347,6 +347,28 @@ pub struct FileObject {
     pub skip_if: Vec<SkipIf>,
 }
 
+/// One keyset-paginated page of `FileHashes` rows for a single algorithm,
+/// packed into parallel arrays and ordered by digest.
+///
+/// Row `i` is `(file_ids[i], digests[offset..offset + digest_lens[i]])` where
+/// `offset` is the sum of the first `i` lens. This is the bulk-read shape for
+/// callers that build in-memory digest indexes (e.g. the image-dedup plugin):
+/// it streams a huge table in bounded chunks (cursor = last digest of the
+/// previous page) with no per-row tuples or `String`s on the wire, and the
+/// `(algorithm, digest)` unique index makes `WHERE algorithm = ? AND digest >
+/// ? ORDER BY digest LIMIT ?` a pure index seek + range scan.
+#[derive(
+    Default, Clone, PartialEq, Eq, Hash, Debug, Deserialize, bitcode::Encode, bitcode::Decode,
+)]
+pub struct FileHashesAlgorithmPage {
+    /// Owning file id per row, same order as `digest_lens`.
+    pub file_ids: Vec<u64>,
+    /// Digest spellings concatenated back to back.
+    pub digests: Vec<u8>,
+    /// Byte length of each digest spelling.
+    pub digest_lens: Vec<u32>,
+}
+
 #[derive(
     Default, Clone, PartialEq, Eq, Hash, Debug, Deserialize, bitcode::Encode, bitcode::Decode,
 )]

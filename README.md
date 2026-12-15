@@ -66,7 +66,11 @@ discarded instead of pooled. Journal-mode switches drain the idle pool
 first (idle connections can make the database-wide pragma fail).
 Per-file/per-row IPC calls were the biggest historical cost — prefer the
 bulk endpoints (`get_file_hashes_all_sha512`, `hashes_files_get_bulk`, …)
-over N single-file lookups.
+over N single-file lookups. Bulk reads that feed whole-library indexes go
+one step further: `get_file_hashes_algorithm_page` streams one algorithm's
+rows keyset-paginated in a packed parallel-array shape (no per-row tuples or
+`String`s on the wire), so the image-dedup plugin builds its multi-million-row
+in-memory digest index in bounded chunks instead of one giant response.
 
 ### IPC transport
 

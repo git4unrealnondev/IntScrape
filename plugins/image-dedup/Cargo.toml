@@ -10,3 +10,4 @@ crate-type = ["cdylib"]
 shared_types = { workspace = true }
 client = { workspace = true }
 base64 = "0.22"
+rayon = { workspace = true }

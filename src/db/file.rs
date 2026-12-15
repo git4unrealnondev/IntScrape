@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use shared_types::FileInternal;
+use shared_types::{FileHashesAlgorithmPage, FileInternal};
 use turso::{Connection, Result, Value, params_from_iter};
 
 use crate::db::{SQL_CHUNK_SIZE, TursoDatabase};
@@ -330,6 +330,68 @@ impl TursoDatabase {
 
         while let Some(row) = rows.next().await? {
             out.push((row.get(0)?, row.get(1)?, row.get(2)?));
+        }
+
+        Ok(out)
+    }
+
+    /// Gets one keyset-paginated page of `(file_id, digest)` rows for a single
+    /// algorithm, ordered by digest, packed into a
+    /// [`FileHashesAlgorithmPage`](shared_types::FileHashesAlgorithmPage).
+    ///
+    /// Companion to `file_hashes_get_all` for callers that only need one
+    /// algorithm (the image-dedup plugin's digest index): the
+    /// `idx_file_hashes_algorithm_digest` unique index makes
+    /// `WHERE algorithm = ? AND digest > ? ORDER BY digest LIMIT ?` a pure
+    /// index seek + range scan (no sorter, no filtered-out rows), and paging
+    /// bounds the daemon's response buffer instead of materializing the whole
+    /// table in one multi-gigabyte answer at library scale.
+    pub(in crate::db) async fn file_hashes_algorithm_page(
+        &self,
+        conn: &Connection,
+        algorithm: &str,
+        after_digest: Option<&str>,
+        limit: usize,
+    ) -> Result<FileHashesAlgorithmPage> {
+        let mut out = FileHashesAlgorithmPage::default();
+        if limit == 0 {
+            return Ok(out);
+        }
+        out.file_ids.reserve(limit);
+        out.digest_lens.reserve(limit);
+        // 11 bytes is the ImageHash no-pad spelling; other algorithms are
+        // longer, so this just avoids the first regrowth.
+        out.digests.reserve(limit.saturating_mul(11));
+
+        let mut rows = match after_digest {
+            // The first page has no cursor; empty digests (a stored empty
+            // string) sort first in binary order and are included here.
+            None => conn
+                .query(
+                    "SELECT file_id, digest FROM FileHashes
+                     WHERE algorithm = ?1
+                     ORDER BY digest LIMIT ?2;",
+                    (algorithm, limit as i64),
+                )
+                .await?,
+            // Later pages resume strictly after the previous page's last
+            // digest, so the scan cannot repeat or skip rows.
+            Some(after) => conn
+                .query(
+                    "SELECT file_id, digest FROM FileHashes
+                     WHERE algorithm = ?1 AND digest > ?2
+                     ORDER BY digest LIMIT ?3;",
+                    (algorithm, after, limit as i64),
+                )
+                .await?,
+        };
+
+        while let Some(row) = rows.next().await? {
+            let file_id: u64 = row.get(0)?;
+            let digest: String = row.get(1)?;
+            out.digest_lens.push(digest.len() as u32);
+            out.digests.extend_from_slice(digest.as_bytes());
+            out.file_ids.push(file_id);
         }
 
         Ok(out)
