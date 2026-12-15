@@ -257,11 +257,24 @@ fn run_async<F: Future>(future: F) -> F::Output {
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         tokio::task::block_in_place(|| handle.block_on(future))
     } else {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_io()
-            .build()
-            .expect("failed to create Tokio runtime for IPC")
+        // Blocking caller outside any Tokio runtime: a plugin linked into the
+        // host process never sees the host's runtime handle (the cdylib links
+        // its own Tokio), and a CLI thread has none. Rebuilding a runtime per
+        // request used to cost every such call a fresh construction; each
+        // thread now builds its fallback runtime once and reuses it.
+        thread_local! {
+            static FALLBACK: std::cell::OnceCell<tokio::runtime::Runtime> =
+                const { std::cell::OnceCell::new() };
+        }
+        FALLBACK.with(|cell| {
+            cell.get_or_init(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_io()
+                    .build()
+                    .expect("failed to create Tokio runtime for IPC")
+            })
             .block_on(future)
+        })
     }
 }
 

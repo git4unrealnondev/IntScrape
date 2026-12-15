@@ -1051,6 +1051,69 @@ impl TursoDatabase {
         Ok(rows.next().await?.is_some())
     }
 
+    /// Every parent relation limited to `limit_to_tag_id`, as
+    /// `(tag_id, relate_tag_id, limit_to)`. Backed by `idx_parents_lim`, so
+    /// this is an index lookup, not a scan. Plugins use it to walk
+    /// plugin-defined structures stored as tag relations (e.g. e6 pools:
+    /// position tags related to post tags, limited to a pool-version tag).
+    pub async fn tag_parents_for_limit(
+        &self,
+        conn: &Connection,
+        limit_to_tag_id: u64,
+    ) -> Result<Vec<(u64, u64, Option<u64>)>> {
+        let mut rows = conn
+            .query(
+                "SELECT tag_id, relate_tag_id, limit_to
+                 FROM Parents
+                 WHERE limit_to = ?1;",
+                (limit_to_tag_id as i64,),
+            )
+            .await?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            let tag_id: i64 = row.get(0)?;
+            let relate_tag_id: i64 = row.get(1)?;
+            let limit_to: Option<i64> = row.get(2)?;
+            out.push((
+                tag_id as u64,
+                relate_tag_id as u64,
+                limit_to.map(|value| value as u64),
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Every parent relation whose relate side is `relate_tag_id`, as
+    /// `(tag_id, relate_tag_id, limit_to)`. Backed by `idx_parents_rel`.
+    /// Plugins use it to find what hangs off one of their tags (e6: a
+    /// post tag's parent/children/pool-position rows).
+    pub async fn tag_parents_for_relate(
+        &self,
+        conn: &Connection,
+        relate_tag_id: u64,
+    ) -> Result<Vec<(u64, u64, Option<u64>)>> {
+        let mut rows = conn
+            .query(
+                "SELECT tag_id, relate_tag_id, limit_to
+                 FROM Parents
+                 WHERE relate_tag_id = ?1;",
+                (relate_tag_id as i64,),
+            )
+            .await?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await? {
+            let tag_id: i64 = row.get(0)?;
+            let relate_tag_id: i64 = row.get(1)?;
+            let limit_to: Option<i64> = row.get(2)?;
+            out.push((
+                tag_id as u64,
+                relate_tag_id as u64,
+                limit_to.map(|value| value as u64),
+            ));
+        }
+        Ok(out)
+    }
+
     /// Resolves a tag's id by name + namespace name.
     async fn tag_id_by_name_ns(&self, conn: &Connection, tag: &Tag) -> Result<Option<u64>> {
         let mut rows = conn

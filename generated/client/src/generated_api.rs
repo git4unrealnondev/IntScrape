@@ -599,6 +599,54 @@ pub fn relationship_get_fileid_async(
 {
     crate::init_data_request_async(crate::SupportedDBRequests::RelationshipGetTagid(tag_id))
 }
+/// Gets every parent relation limited to one tag, as
+/// `(tag_id, relate_tag_id, limit_to)`. Index-backed; lets plugins
+/// resolve structures they stored as tag relations (e6 pools).
+#[allow(clippy::too_many_arguments)]
+pub fn tag_parents_for_limit(
+    limit_to_tag_id: u64,
+) -> Result<Vec<(u64, u64, Option<u64>)>, Box<dyn std::error::Error>> {
+    crate::init_data_request(crate::SupportedDBRequests::TagParentsForLimit(
+        limit_to_tag_id,
+    ))
+}
+/// Gets every parent relation limited to one tag, as
+/// `(tag_id, relate_tag_id, limit_to)`. Index-backed; lets plugins
+/// resolve structures they stored as tag relations (e6 pools).
+#[allow(clippy::too_many_arguments)]
+pub fn tag_parents_for_limit_async(
+    limit_to_tag_id: u64,
+) -> impl std::future::Future<
+    Output = Result<Vec<(u64, u64, Option<u64>)>, Box<dyn std::error::Error + Send + Sync>>,
+> {
+    crate::init_data_request_async(crate::SupportedDBRequests::TagParentsForLimit(
+        limit_to_tag_id,
+    ))
+}
+/// Gets every parent relation whose relate side is one tag, as
+/// `(tag_id, relate_tag_id, limit_to)`. Index-backed; complements
+/// `tag_parents_for_limit` for walking plugin tag structures.
+#[allow(clippy::too_many_arguments)]
+pub fn tag_parents_for_relate(
+    relate_tag_id: u64,
+) -> Result<Vec<(u64, u64, Option<u64>)>, Box<dyn std::error::Error>> {
+    crate::init_data_request(crate::SupportedDBRequests::TagParentsForRelate(
+        relate_tag_id,
+    ))
+}
+/// Gets every parent relation whose relate side is one tag, as
+/// `(tag_id, relate_tag_id, limit_to)`. Index-backed; complements
+/// `tag_parents_for_limit` for walking plugin tag structures.
+#[allow(clippy::too_many_arguments)]
+pub fn tag_parents_for_relate_async(
+    relate_tag_id: u64,
+) -> impl std::future::Future<
+    Output = Result<Vec<(u64, u64, Option<u64>)>, Box<dyn std::error::Error + Send + Sync>>,
+> {
+    crate::init_data_request_async(crate::SupportedDBRequests::TagParentsForRelate(
+        relate_tag_id,
+    ))
+}
 /// Gets file relationships for multiple tags in one IPC request.
 #[allow(clippy::too_many_arguments)]
 pub fn relationship_get_fileid_many(

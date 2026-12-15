@@ -32,6 +32,26 @@ rebuilt per page → multi-minute hangs at millions of files. Fixed in
 `listed_digests` / `dedup_list_impl` with multi-index hashing + `u64` XOR verify
 + a per-floor cache.
 
+## Plugin tests
+
+Mirror the daemon's `src/db` test layout: no inline `#[cfg(test)] mod tests`
+blocks in plugin production files. Each production file's tests live in
+`src/tests/<module>.rs` beside it, wired at the bottom of the production
+file with:
+
+```rust
+#[cfg(test)]
+#[path = "tests/<module>.rs"]
+mod tests;
+```
+
+The extracted file opens with `//! Tests for the `<module>` module.` plus
+`use super::*;` (the production module itself). One test file per
+production file; sub-crates (`file-thumbnail/thumbnailer`, `meganz/mega`)
+follow the same rule inside their own `src/`. Path-relative test fixtures
+(`include_bytes!` etc.) resolve from the new location — adjust `../` depth
+when moving a test.
+
 ## Build / deploy
 
 - `cargo build --release` rebuilds the daemon **and** all plugins into

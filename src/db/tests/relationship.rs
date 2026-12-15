@@ -735,6 +735,62 @@ async fn relationship_get_file_id_bulk_matches_per_tag() {
     assert_eq!(single2.len(), 2);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tag_parents_for_limit_returns_only_matching_limit() {
+    let db = new_test_db().await;
+    let conn = db.connect().unwrap();
+
+    let pos0 = tag_id(&db, &conn, "0", "E621_Pool_Position").await;
+    let pos1 = tag_id(&db, &conn, "1", "E621_Pool_Position").await;
+    let post_a = tag_id(&db, &conn, "100", "E621_Post_Id").await;
+    let post_b = tag_id(&db, &conn, "200", "E621_Post_Id").await;
+    let limit = tag_id(&db, &conn, "42_1700000000", "E621_Pool_Timestamp").await;
+    let other_limit = tag_id(&db, &conn, "43_1700000000", "E621_Pool_Timestamp").await;
+
+    let parents: Vec<TagParents> = vec![
+        TagParents {
+            tag_id: pos0,
+            relate_tag_id: post_a,
+            limit_to: Some(limit),
+        },
+        TagParents {
+            tag_id: pos1,
+            relate_tag_id: post_b,
+            limit_to: Some(limit),
+        },
+        TagParents {
+            tag_id: pos0,
+            relate_tag_id: post_a,
+            limit_to: Some(other_limit),
+        },
+    ];
+    db.parents_bulk_add(&conn, &parents).await.unwrap();
+
+    let rows = db.tag_parents_for_limit(&conn, limit).await.unwrap();
+    let got: HashSet<(u64, u64, Option<u64>)> = rows.into_iter().collect();
+    assert_eq!(
+        got,
+        HashSet::from([(pos0, post_a, Some(limit)), (pos1, post_b, Some(limit))])
+    );
+    assert!(db
+        .tag_parents_for_limit(&conn, 999_999)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // The relate side finds the same rows from the post tag's side,
+    // including the other pool version's row.
+    let by_relate = db.tag_parents_for_relate(&conn, post_a).await.unwrap();
+    let got_by_relate: HashSet<(u64, u64, Option<u64>)> = by_relate.into_iter().collect();
+    assert_eq!(
+        got_by_relate,
+        HashSet::from([
+            (pos0, post_a, Some(limit)),
+            (pos0, post_a, Some(other_limit)),
+        ])
+    );
+}
+
 fn tag_set(ns: &str, n: u64) -> HashSet<Tag> {
     (0..n)
         .map(|i| Tag {

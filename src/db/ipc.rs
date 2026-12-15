@@ -638,6 +638,38 @@ impl TursoDatabase {
             .unwrap_or_default()
     }
 
+    /// Gets every parent relation limited to one tag, as
+    /// `(tag_id, relate_tag_id, limit_to)`. Index-backed; lets plugins
+    /// resolve structures they stored as tag relations (e6 pools).
+    #[ipc(name = "tag_parents_for_limit", request = "TagParentsForLimit")]
+    pub async fn ipc_tag_parents_for_limit(
+        &self,
+        limit_to_tag_id: &u64,
+    ) -> Vec<(u64, u64, Option<u64>)> {
+        let Ok(conn) = self.db.connect() else {
+            return Vec::new();
+        };
+        self.tag_parents_for_limit(&conn, *limit_to_tag_id)
+            .await
+            .unwrap_or_default()
+    }
+
+    /// Gets every parent relation whose relate side is one tag, as
+    /// `(tag_id, relate_tag_id, limit_to)`. Index-backed; complements
+    /// `tag_parents_for_limit` for walking plugin tag structures.
+    #[ipc(name = "tag_parents_for_relate", request = "TagParentsForRelate")]
+    pub async fn ipc_tag_parents_for_relate(
+        &self,
+        relate_tag_id: &u64,
+    ) -> Vec<(u64, u64, Option<u64>)> {
+        let Ok(conn) = self.db.connect() else {
+            return Vec::new();
+        };
+        self.tag_parents_for_relate(&conn, *relate_tag_id)
+            .await
+            .unwrap_or_default()
+    }
+
     /// Gets file relationships for multiple tags in one IPC request.
     #[ipc(
         name = "relationship_get_fileid_many",
