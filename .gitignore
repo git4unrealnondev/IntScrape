@@ -16,4 +16,5 @@ thumbnails*
 dumpster*
 /tor-serve
 **models
-scripts
+scripts/*
+!scripts/build-images.sh
