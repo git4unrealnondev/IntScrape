@@ -32,6 +32,16 @@ Configuration is via environment variables (defaults are relative to the
 current working directory, so you no longer have to run from the source
 tree):
 
+### Docker images
+
+`scripts/build-images.sh` builds both production images in one step —
+`localhost/intscrape` (daemon + plugins, cargo-chef dependency layer +
+sccache) and `localhost/webui` (webui compiled in-image) — reusing host
+caches under `~/.cache/intscrape/` so rebuilds only compile what changed.
+It expects the webui repo next to this one (`../webui-Rusthydrus`);
+override with `INTSCRAPE_CONTEXT` / `WEBUI_CONTEXT`, and the image tags
+with `API_IMAGE` / `WEBUI_IMAGE`.
+
 | Variable | Default | Meaning |
 |---|---|---|
 | `INTSCRAPE_DB_PATH` | `turso.db` | Turso database file |

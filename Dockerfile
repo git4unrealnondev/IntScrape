@@ -20,7 +20,11 @@ WORKDIR /src
 ARG RUST_VERSION=1.97.1
 
 # Install the native dependencies required by the workspace, then the pinned
-# Rust toolchain and cargo-chef.
+# Rust toolchain. cargo-chef and sccache come from elsewhere below: chef as a
+# prebuilt binary (compiling it from source via `cargo install` was minutes of
+# every cold build) and sccache from pacman (the build script mounts a host
+# cache at /cache/sccache so rebuilds on this machine skip recompiling
+# unchanged crates entirely).
 RUN pacman -Syu --noconfirm \
     base-devel \
     ca-certificates \
@@ -32,14 +36,18 @@ RUN pacman -Syu --noconfirm \
     libbluray \
     openssl \
     pkgconf \
+    sccache \
     sqlite \
     && pacman -Scc --noconfirm \
     && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
         | sh -s -- -y --profile minimal --default-toolchain "${RUST_VERSION}" \
-            --component rustfmt \
-    && "$HOME/.cargo/bin/cargo" install cargo-chef --locked
+            --component rustfmt
 
-ENV PATH="/root/.cargo/bin:${PATH}"
+COPY --from=lukemathwalker/cargo-chef:latest /usr/local/cargo/bin/cargo-chef /root/.cargo/bin/cargo-chef
+
+ENV PATH="/root/.cargo/bin:${PATH}" \
+    RUSTC_WRAPPER=sccache \
+    SCCACHE_DIR=/cache/sccache
 
 FROM chef AS planner
 COPY . .
@@ -52,7 +60,11 @@ COPY --from=planner /src/recipe.json recipe.json
 # Build dependencies only - this is the caching Docker layer! Source edits in
 # the COPY below do not recompile it as long as Cargo.lock/manifests are
 # unchanged.
-RUN cargo chef cook --release --recipe-path recipe.json
+ARG CARGO_BUILD_JOBS=
+RUN <<'EOF'
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$(nproc)}"
+cargo chef cook --release --recipe-path recipe.json
+EOF
 COPY . .
 ARG BUILD_REVISION=unknown
 
@@ -69,6 +81,7 @@ ARG BUILD_REVISION=unknown
 # can still be built, and say so loudly.
 RUN <<'EOF'
 set -eu
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$(nproc)}"
 
 echo "Building revision ${BUILD_REVISION}"
 rm -rf compiled_plugins bin

@@ -3,8 +3,13 @@ target
 .vscode
 compiled_plugins
 *.db*
+*.redb*
+log*
 log.txt
-flamegraph.svg
+flamegraph*
+perf*
+dumpster*
+models
 thumbnails
 files
 tor-serve
