@@ -1,5 +1,14 @@
 # syntax=docker/dockerfile:1
-FROM archlinux:base AS chef
+
+# Pinned base image + frozen Arch snapshot: without these, every rebuild
+# re-pulls a floating archlinux:base and `pacman -Syu` re-upgrades the whole
+# OS (slow, and a random upstream package change can break the build).
+# Bump both together (digest from `podman images --digests`, snapshot a
+# recent complete day from https://archive.archlinux.org/repos/).
+ARG BASE_IMAGE=archlinux:base@sha256:41533ff3bb032b592d715e3b9cb77853bb2135778af096eb618cec6e80eac08c
+ARG ARCH_SNAPSHOT=2026/12/14
+
+FROM ${BASE_IMAGE} AS chef
 
 WORKDIR /src
 
@@ -19,13 +28,18 @@ WORKDIR /src
 # "'rustfmt' is not installed for the toolchain ...".
 ARG RUST_VERSION=1.97.1
 
-# Install the native dependencies required by the workspace, then the pinned
-# Rust toolchain. cargo-chef and sccache come from elsewhere below: chef as a
-# prebuilt binary (compiling it from source via `cargo install` was minutes of
-# every cold build) and sccache from pacman (the build script mounts a host
-# cache at /cache/sccache so rebuilds on this machine skip recompiling
-# unchanged crates entirely).
-RUN pacman -Syu --noconfirm \
+# Install the native dependencies required by the workspace from the frozen
+# Arch snapshot (`pacman -Sy` against the snapshot repo, no full upgrade),
+# then — in its own layer below, so toolchain bumps don't redo the OS
+# packages — the pinned Rust toolchain. cargo-chef and sccache come from
+# elsewhere: chef as a prebuilt binary (compiling it from source via
+# `cargo install` was minutes of every cold build) and sccache from pacman
+# (the build script mounts a host cache at /cache/sccache so rebuilds on
+# this machine skip recompiling unchanged crates entirely).
+ARG ARCH_SNAPSHOT
+RUN <<'EOF'
+printf 'Server = https://archive.archlinux.org/repos/%s/$repo/os/$arch\n' "${ARCH_SNAPSHOT}" > /etc/pacman.d/mirrorlist
+pacman -Sy --noconfirm \
     base-devel \
     ca-certificates \
     clang \
@@ -38,8 +52,10 @@ RUN pacman -Syu --noconfirm \
     pkgconf \
     sccache \
     sqlite \
-    && pacman -Scc --noconfirm \
-    && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+    && pacman -Scc --noconfirm
+EOF
+
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
         | sh -s -- -y --profile minimal --default-toolchain "${RUST_VERSION}" \
             --component rustfmt
 
@@ -104,20 +120,26 @@ done
 test -n "$(find compiled_plugins -maxdepth 1 -type f -name '*.so' -print -quit)"
 EOF
 
-FROM archlinux:base
+FROM ${BASE_IMAGE}
 WORKDIR /app
+
+ARG ARCH_SNAPSHOT
 
 ARG BUILD_REVISION=unknown
 LABEL org.opencontainers.image.revision=$BUILD_REVISION
 
-# Keep only the runtime dependencies in the final image.
-RUN pacman -Syu --noconfirm \
+# Keep only the runtime dependencies in the final image, from the same
+# frozen snapshot as the builder (no floating OS upgrade).
+RUN <<'EOF'
+printf 'Server = https://archive.archlinux.org/repos/%s/$repo/os/$arch\n' "${ARCH_SNAPSHOT}" > /etc/pacman.d/mirrorlist
+pacman -Sy --noconfirm \
     ca-certificates \
     ffmpeg \
     libbluray \
     openssl \
     sqlite \
     && pacman -Scc --noconfirm
+EOF
 
 COPY --from=builder /src/bin/intscrape /app/intscrape
 COPY --from=builder /src/compiled_plugins /app/compiled_plugins
