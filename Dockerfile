@@ -118,33 +118,34 @@ for plugin_dir in plugins/*/; do
     fi
 done
 test -n "$(find compiled_plugins -maxdepth 1 -type f -name '*.so' -print -quit)"
+
+# Scratch-runtime closure: copy every shared library the binary + plugins
+# actually link (transitively, via ldd) plus the glibc loader and the CA
+# bundle, so the final image needs no OS userspace or package manager.
+mkdir -p /runtime-root
+{
+    ldd bin/intscrape compiled_plugins/*.so 2>/dev/null | awk '/=> \//{print $3} /^\//{print $1}'
+    echo /lib64/ld-linux-x86-64.so.2
+} | sort -u | while read -r lib; do
+    mkdir -p "/runtime-root$(dirname "$lib")"
+    cp -L "$lib" "/runtime-root$lib"
+done
+mkdir -p /runtime-root/etc/ssl/certs /runtime-root/tmp
+cp /etc/ssl/certs/ca-certificates.crt /runtime-root/etc/ssl/certs/ca-certificates.crt
+# Account databases: some libraries (Arti in tor-serve) resolve uids/gids
+# through them and fail hard when absent.
+cp /etc/passwd /etc/group /runtime-root/etc/
+cp /etc/nsswitch.conf /runtime-root/etc/ 2>/dev/null || true
 EOF
 
-FROM ${BASE_IMAGE}
+FROM scratch
 WORKDIR /app
-
-ARG ARCH_SNAPSHOT
 
 ARG BUILD_REVISION=unknown
 LABEL org.opencontainers.image.revision=$BUILD_REVISION
 
-# Keep only the runtime dependencies in the final image, from the same
-# frozen snapshot as the builder (no floating OS upgrade).
-RUN <<'EOF'
-printf 'Server = https://archive.archlinux.org/repos/%s/$repo/os/$arch\n' "${ARCH_SNAPSHOT}" > /etc/pacman.d/mirrorlist
-pacman -Sy --noconfirm \
-    ca-certificates \
-    ffmpeg \
-    libbluray \
-    openssl \
-    sqlite \
-    && pacman -Scc --noconfirm
-EOF
-
+COPY --from=builder /runtime-root/ /
 COPY --from=builder /src/bin/intscrape /app/intscrape
 COPY --from=builder /src/compiled_plugins /app/compiled_plugins
-# The plugins are linked against the FFmpeg libraries from the builder image.
-COPY --from=builder /usr/lib/libav*.so* /usr/lib/
-COPY --from=builder /usr/lib/libsw*.so* /usr/lib/
 
 ENTRYPOINT ["/app/intscrape"]
